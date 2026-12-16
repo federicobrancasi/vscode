@@ -17,6 +17,7 @@ import { NullLogService } from '../../../log/common/log.js';
 import { AhpJsonlLogger, AhpJsonlLogRetention, getAhpLogByteLength, isAhpJsonlLoggingEnabled, isAhpLogFileFor, stringifyAhpLogEntry } from '../../common/ahpJsonlLogger.js';
 import { AnswerShellAuthenticationExtensionMethod, RegisterGitHubEnvironmentExtensionMethod } from '../../common/agentHostExtensionProtocol.js';
 import { ClientForwardingDataNotification, ClientGitCredentialExtensionMethod } from '../../common/clientForwardingProtocol.js';
+import { gitHubEnvironmentServerMethod } from '../../common/gitHubEnvironmentServerProtocol.js';
 
 suite('AhpJsonlLogger', () => {
 
@@ -703,7 +704,137 @@ suite('AhpJsonlLogger', () => {
 		assert.ok(lines[2].length < 1024 * 1024);
 	});
 
+	test('excludes GitHub environment server frames in both directions without disturbing surrounding logs or budget', async () => {
+		const tokenCanary = 'GHENV-TOKEN-CANARY-9f2a';
+		const binaryCanary = 'R0hFTlYtQklOQVJZLUNBTkFSWQ==';
+		const malformedCanary = 'GHENV-MALFORMED-CANARY-7c3d';
+		const binding = '11111111-1111-4111-8111-111111111111';
+		let getterReads = 0;
+
+		const boundFrame = { jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: { binding, kind: 'bound', connectionToken: tokenCanary, expiresAt: 123456 } };
+		const dataFrame = { jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: { binding, kind: 'data', stream: 1, offset: 0, data: binaryCanary } };
+		const malformedFrames: object[] = [
+			{ jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: malformedCanary },
+			{ jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: [malformedCanary] },
+			{ jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: null, extra: malformedCanary },
+			{ jsonrpc: '2.0', id: 77, method: gitHubEnvironmentServerMethod, params: { kind: 'bound', connectionToken: tokenCanary, unexpected: malformedCanary } },
+			{ jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, get params() { getterReads++; return { binding, kind: 'bound', connectionToken: tokenCanary }; } },
+		];
+		const oversizedFrame = { jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: { binding, kind: 'data', stream: 1, offset: 0, data: `${binaryCanary}${'A'.repeat(2 * 1024 * 1024)}` } };
+
+		const onlyExcludedFiles = store.add(new FileService(new NullLogService()));
+		const onlyExcludedProvider = store.add(new RecordingInMemoryFileSystemProvider());
+		store.add(onlyExcludedFiles.registerProvider('file', onlyExcludedProvider));
+		const onlyExcludedLogger = store.add(new AhpJsonlLogger(
+			{ logsHome: URI.file('/ghenv-only'), logId: 'host', connectionId: 'client', transport: 'mission-control' },
+			onlyExcludedFiles, new NullLogService(),
+		));
+		for (const dir of ['c2s', 's2c'] as const) {
+			onlyExcludedLogger.log({ jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: { binding, kind: 'bind' } }, dir);
+			onlyExcludedLogger.log(boundFrame, dir);
+			onlyExcludedLogger.log(dataFrame, dir);
+			onlyExcludedLogger.log({ jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: { binding, kind: 'credit', stream: 1, consumed: 16 } }, dir);
+			onlyExcludedLogger.log({ jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: { binding, kind: 'end', stream: 1 } }, dir);
+			onlyExcludedLogger.log({ jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: { binding, kind: 'reset', stream: 1 } }, dir);
+			onlyExcludedLogger.log({ jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: { binding, kind: 'revoke' } }, dir);
+			for (const malformed of malformedFrames) {
+				onlyExcludedLogger.log(malformed, dir);
+			}
+			onlyExcludedLogger.log(oversizedFrame, dir, 4 * 1024 * 1024);
+		}
+		await onlyExcludedLogger.flush();
+
+		const mixedFiles = store.add(new FileService(new NullLogService()));
+		const mixedProvider = store.add(new RecordingInMemoryFileSystemProvider());
+		store.add(mixedFiles.registerProvider('file', mixedProvider));
+		const mixedLogger = store.add(new AhpJsonlLogger(
+			{ logsHome: URI.file('/ghenv-mixed'), logId: 'host', connectionId: 'client', transport: 'mission-control' },
+			mixedFiles, new NullLogService(),
+		));
+		mixedLogger.log({ jsonrpc: '2.0', id: 1, method: 'ping' }, 'c2s');
+		mixedLogger.log(boundFrame, 's2c');
+		mixedLogger.log(dataFrame, 'c2s');
+		for (const malformed of malformedFrames) {
+			mixedLogger.log(malformed, 's2c');
+		}
+		mixedLogger.log(oversizedFrame, 's2c', 4 * 1024 * 1024);
+		mixedLogger.log({ jsonrpc: '2.0', id: 1, result: { ok: true } }, 's2c');
+		await mixedLogger.flush();
+
+		const boundedFiles = createInMemoryFileService(store, Schemas.file);
+		const boundedLogger = store.add(new AhpJsonlLogger(
+			{ logsHome: URI.file('/ghenv-bounded'), logId: 'host', connectionId: 'client', transport: 'mission-control', maxPendingBytes: 1 },
+			boundedFiles, new NullLogService(),
+		));
+		boundedLogger.log({ jsonrpc: '2.0', id: 10, result: 'kept' }, 's2c');
+		boundedLogger.log(boundFrame, 's2c');
+		boundedLogger.log(dataFrame, 'c2s');
+		await boundedLogger.flush();
+
+		const mixedContent = (await mixedFiles.readFile(mixedLogger.resource)).value.toString();
+		const mixedEntries = mixedContent.trim().split('\n').map(line => JSON.parse(line));
+		const boundedEntries = (await boundedFiles.readFile(boundedLogger.resource)).value.toString().trim().split('\n').map(line => JSON.parse(line));
+		assert.deepStrictEqual({
+			onlyExcludedFileExists: await onlyExcludedFiles.exists(onlyExcludedLogger.resource),
+			onlyExcludedWrites: onlyExcludedProvider.writeCount,
+			onlyExcludedBytes: onlyExcludedProvider.writtenBytes,
+			getterReads,
+			mixedWriteCount: mixedProvider.writeCount,
+			mixedIds: mixedEntries.map(entry => ({ id: entry.id, dir: entry._ahpLog.dir })),
+			mixedLeaks: [tokenCanary, binaryCanary, malformedCanary, gitHubEnvironmentServerMethod].map(canary => mixedContent.includes(canary)),
+			boundedEntries: boundedEntries.map(entry => ({ id: entry.id, dropped: entry._ahpLog.droppedEntries })),
+			liveUnchanged: { token: boundFrame.params.connectionToken, data: dataFrame.params.data },
+		}, {
+			onlyExcludedFileExists: false,
+			onlyExcludedWrites: 0,
+			onlyExcludedBytes: 0,
+			getterReads: 0,
+			mixedWriteCount: 1,
+			mixedIds: [{ id: 1, dir: 'c2s' }, { id: 1, dir: 's2c' }],
+			mixedLeaks: [false, false, false, false],
+			boundedEntries: [{ id: 10, dropped: undefined }],
+			liveUnchanged: { token: tokenCanary, data: binaryCanary },
+		});
+	});
+
 	suite('stringifyAhpLogEntry', () => {
+		test('scrubs standalone, malformed and batched GitHub environment server frames without mutating live payloads', () => {
+			const tokenCanary = 'GHENV-STRINGIFY-TOKEN-CANARY';
+			const binaryCanary = 'R0hFTlYtU1RSSU5HSUZZLUJJTkFSWQ==';
+			const malformedCanary = 'GHENV-STRINGIFY-MALFORMED-CANARY';
+			const topLevelCanary = 'GHENV-STRINGIFY-TOPLEVEL-CANARY';
+			const binding = '22222222-2222-4222-8222-222222222222';
+			const boundFrame = { jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: { binding, kind: 'bound', connectionToken: tokenCanary, expiresAt: 100 } };
+			const dataFrame = { jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: { binding, kind: 'data', stream: 1, offset: 0, data: binaryCanary } };
+			const malformedFrame = { jsonrpc: topLevelCanary, id: 9, method: gitHubEnvironmentServerMethod, authorization: topLevelCanary, extra: topLevelCanary, params: malformedCanary };
+			const normalBefore = { jsonrpc: '2.0', id: 1, method: 'ping' };
+			const normalAfter = { jsonrpc: '2.0', id: 2, result: { ok: true } };
+			const relayBatch = { kind: 'batch', generation: 1, items: [normalBefore, boundFrame, dataFrame, malformedFrame, normalAfter] };
+			const jsonRpcBatch = [normalBefore, boundFrame, normalAfter];
+
+			const liveBefore = JSON.stringify([boundFrame, dataFrame, malformedFrame, relayBatch, jsonRpcBatch]);
+			const serialized = [boundFrame, dataFrame, malformedFrame, relayBatch, jsonRpcBatch].map(value => stringifyAhpLogEntry(value));
+			const combined = serialized.join('\n');
+			const scrubbed = { jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: '<redacted github environment server frame>' };
+			const scrubbedMalformed = { method: gitHubEnvironmentServerMethod, params: '<redacted github environment server frame>' };
+
+			assert.deepStrictEqual({
+				parsed: serialized.map(entry => JSON.parse(entry)),
+				leaks: [tokenCanary, binaryCanary, malformedCanary, topLevelCanary].map(canary => combined.includes(canary)),
+				unchanged: JSON.stringify([boundFrame, dataFrame, malformedFrame, relayBatch, jsonRpcBatch]) === liveBefore,
+			}, {
+				parsed: [
+					scrubbed,
+					scrubbed,
+					scrubbedMalformed,
+					{ kind: 'batch', generation: 1, items: [normalBefore, scrubbed, scrubbed, scrubbedMalformed, normalAfter] },
+					[normalBefore, scrubbed, normalAfter],
+				],
+				leaks: [false, false, false, false],
+				unchanged: true,
+			});
+		});
+
 		test('redacts proxy authorization results without changing the live value', () => {
 			const result = { jsonrpc: '2.0', id: 1, result: { authorization: 'Negotiate private-ticket' } };
 			const credentials = { jsonrpc: '2.0', id: 2, result: { username: 'user', password: 'private-password' } };

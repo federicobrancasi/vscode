@@ -36,6 +36,36 @@ Backend tests supply `IMissionControlOptions` directly to `MissionControlEnviron
 
 The backend setting's experimental feature tag does not restrict availability to development builds.
 
+### Desktop and browser resolver development
+
+The `gitHubEnvironmentResolver` proposal lets Remote - Tunnels under development request a managed connection for the current window's `ghenv+` authority. The suffix is the lowercase hex encoding of the UTF-8 environment ID, not a display name. The resolver runs in the local extension process on desktop or the local worker on web, never on the remote extension host. Core refreshes account-scoped discovery and requires an admitted, online user-local Mission Control connection for that ID.
+
+Chat access alone does not grant server access. The listener is off by default: no production composition supplies a server grant. Only the [local integration fixture](../../../../../../test/integration/ghenv/run.mts) opts in. The resolver neither installs a server nor opens a Dev Tunnel or a general TCP connection. Removing the host grant revokes the editor binding without removing ordinary chat access.
+
+`vscode.githubEnvironmentServer: 1` in handshake metadata advertises protocol support, never a credential. An explicit resolution requests a new binding on the active owner-authenticated Mission Control connection. The host chooses the pre-provisioned endpoint; the client cannot supply a destination. Management and extension-host connections open independent streams. Each `vscode/githubEnvironmentServer/frame` notification belongs to a single binding. Flow control counts consumed payload bytes rather than serialized AHP sizes or Web PubSub publish acknowledgements. A transport change invalidates the binding instead of replaying pending editor data. VS Code Server handles its own reconnection after fresh admission.
+
+Treat these messages as confidential, including the server-specific handshake and data frames. This experimental contract is for local validation only. It does not establish an approved channel for live server authentication or protect application bytes from the service. Do not enable it on a live listener without an approved protection and revocation scheme, host consent, policy enforcement, service limits and compatible signed builds.
+
+The macOS fixture launches the source-built VS Code Server on a private socket and a disposable development editor. The browser run uses the local vscode.dev development workbench, installed Chrome and a local build of the extension without its optional Marketplace extension pack. Only the generated project is trusted for the workflow checks.
+
+| Mode | What is exercised |
+|---|---|
+| Default | Direct fixture IPC to the private server, for diagnosing the managed authority handshake. |
+| `--relay` | Historical control: in-memory AHP pair with test-only methods and Web PubSub codecs. |
+| `--service` | Production AHP client, relay transport, Mission Control lane, protocol handler, binding and host IPC endpoint. The editor test bridge carries only the simulated Web PubSub service traffic and local bootstrap. A fixture supplies synthetic discovery, identity, owner consent and service sockets. Neither a real account nor an external service is used. |
+
+From the Core root, use a matching `pnpm run build-fast`, `pnpm run electron`, `pnpm run gulp node` and, for web, `pnpm run compile-web`. Supply the packaged extension directory and, for web, the built development embedder checkout:
+
+```sh
+node --import ./test/integration/ghenv/register.mts --test test/integration/ghenv/*.test.mts
+node test/integration/ghenv/run.mts /path/to/remote-tunnels/extension
+node test/integration/ghenv/run.mts /path/to/remote-tunnels/extension --relay
+node test/integration/ghenv/run.mts /path/to/remote-tunnels/extension --service
+node test/integration/ghenv/run.mts /path/to/remote-tunnels/extension --service --web=/path/to/vscode-dev
+```
+
+The runner checks the server's launch records against a workspace-only extension's process and per-run challenge. Append `--inspect-window` to keep the fixture open for manual checks. Stop the runner to remove its temporary profiles and project.
+
 ### Disable mirrored repository metadata
 
 Set the unregistered, default-off `chat.agentHost.experimentalMissionControl.disableRepositoryMetadata` setting to `true` in the host owner's local User settings to skip repository resolution and omit the `project` field from newly registered mirrored sessions. Application user settings also apply; workspace, workspace-folder, remote-user, and default values cannot enable it. Session actions and SDK metadata continue to be mirrored, and local AHP project identity and the environment's project catalogue are unchanged.

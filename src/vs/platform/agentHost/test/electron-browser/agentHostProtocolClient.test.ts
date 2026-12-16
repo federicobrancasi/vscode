@@ -128,6 +128,8 @@ import type { DispatchActionParams, Implementation } from '../../common/state/pr
 import { agentsWindowAgentHostClientInfo, editorWindowAgentHostClientInfo } from '../../common/agentHostClientInfo.js';
 import { AgentHostChatUrisCapabilityMetaKey, AgentHostSessionUrisCapabilityMetaKey } from '../../common/meta/agentHostSessionUrisMeta.js';
 import { AgentHostClientConnectionKind } from '../../common/agentHostTelemetry.js';
+import { gitHubEnvironmentServerMethod, readGitHubEnvironmentServerFrame } from '../../common/gitHubEnvironmentServerProtocol.js';
+import { GitHubEnvironmentServerCapabilityMetaKey } from '../../common/meta/gitHubEnvironmentServerMeta.js';
 import { DEFAULT_RECONNECT_POLICY, type IRemoteAgentHostReconnectPolicy } from '../../common/reconnectPolicy.js';
 import { IWorkspaceTrustEnablementService, IWorkspaceTrustManagementService, IWorkspaceTrustRequestService, type ResourceTrustRequestOptions } from '../../../workspace/common/workspaceTrust.js';
 
@@ -2385,6 +2387,52 @@ suite('AgentHostProtocolClient', () => {
 			await initialize(client, transport);
 			await assert.rejects(client.authenticate({ resource, token: 'must-not-leak' }), /independently trusted recipient key/);
 			assert.strictEqual(transport.sentMessages.some(message => hasKey(message, { method: true }) && message.method === 'authenticate'), false);
+		});
+	});
+
+	suite('GitHub Environment server admission', () => {
+		test('does not bind implicitly, on a different transport, a passive lane or an unknown version', async () => {
+			for (const [kind, version, passive] of [
+				[AgentHostClientConnectionKind.MissionControl, undefined, false],
+				[AgentHostClientConnectionKind.MissionControl, 2, false],
+				[AgentHostClientConnectionKind.MissionControl, 1, true],
+				[AgentHostClientConnectionKind.WebPubSub, 1, false],
+				[AgentHostClientConnectionKind.DevTunnel, 1, false],
+			] as const) {
+				const { client, transport } = createClient(disposables.add(new TestProtocolTransport(kind)));
+				await connectClient(client, transport, { [GitHubEnvironmentServerCapabilityMetaKey]: version, 'copilot.passive': passive });
+				const server = await client.acquireGitHubEnvironmentServer(CancellationToken.None);
+				assert.deepStrictEqual({ server, sent: transport.sentMessages.filter(m => hasKey(m, { method: true }) && m.method === gitHubEnvironmentServerMethod) }, { server: undefined, sent: [] });
+			}
+		});
+
+		test('only a current binding can complete a dial, and cancellation resets an opening stream', async () => {
+			const { client, transport } = createClient(disposables.add(new TestProtocolTransport(AgentHostClientConnectionKind.MissionControl)));
+			await connectClient(client, transport, { [GitHubEnvironmentServerCapabilityMetaKey]: 1 });
+			const last = () => {
+				const message = transport.sentMessages.at(-1);
+				assert.ok(message && hasKey(message, { params: true }));
+				return readGitHubEnvironmentServerFrame(message.params);
+			};
+			const first = client.acquireGitHubEnvironmentServer(CancellationToken.None);
+			const original = last();
+			assert.ok(original?.kind === 'bind');
+			const next = client.acquireGitHubEnvironmentServer(CancellationToken.None);
+			await assert.rejects(first);
+			const current = last();
+			assert.ok(current?.kind === 'bind');
+			for (const binding of [original.binding, current.binding]) {
+				transport.fireExtensionNotification({ jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: { binding, kind: 'bound', expiresAt: Date.now() + 60_000, connectionToken: binding } });
+			}
+			const server = (await next)?.get();
+			assert.ok(server && server.connectionToken === current.binding);
+			const dial = disposables.add(new CancellationTokenSource());
+			const opened = server.openStream(dial.token);
+			const opening = last();
+			assert.ok(opening?.kind === 'open');
+			dial.cancel();
+			await assert.rejects(opened);
+			assert.deepStrictEqual(last(), { ...opening, kind: 'reset' });
 		});
 	});
 

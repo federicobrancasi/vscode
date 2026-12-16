@@ -26,7 +26,7 @@ import { URI } from '../../../base/common/uri.js';
 import { generateUuid } from '../../../base/common/uuid.js';
 import { newAgentHostSessionUri } from '../common/agentHostSessionIdentity.js';
 import { AgentHostChatUrisCapabilityMetaKey, AgentHostSessionUrisCapabilityMetaKey } from '../common/meta/agentHostSessionUrisMeta.js';
-import { readRelayKeepAliveTimeout } from '../common/meta/relayConnectionMeta.js';
+import { isPassiveRelayConnection, readRelayKeepAliveTimeout } from '../common/meta/relayConnectionMeta.js';
 import { supportsAgentHostWorktreeDiskUsage } from '../common/meta/agentHostWorktreeDiskUsageMeta.js';
 import { servesAgentHostConnectionChannel } from '../common/meta/agentHostConnectionChannelsMeta.js';
 import { supportsAgentHostManagedWorktrees, supportsAgentHostWorktreeCleanup, supportsForceWorktreeCleanup, supportsPrepareSessionWorktreeCleanup } from '../common/meta/agentHostWorktreeCleanupMeta.js';
@@ -41,6 +41,9 @@ import { AgentHostChannelSubscription, agentHostStateChannelPolicy, agentHostSta
 import { countsAgainstWindow } from '../common/state/protocol/window-exempt.generated.js';
 import { AgentHostChannelError, AgentHostChannelErrorCode, reportAgentHostChannelFailure } from '../common/agentHostChannelTelemetry.js';
 import { AgentHostTcpBudget, AgentHostTcpConnection, agentHostTcpReceiveLimits, type IAgentHostTcpConnection } from '../common/agentHostTcpConnection.js';
+import { gitHubEnvironmentServerMethod, type GitHubEnvironmentServerFrame } from '../common/gitHubEnvironmentServerProtocol.js';
+import { supportsGitHubEnvironmentServer } from '../common/meta/gitHubEnvironmentServerMeta.js';
+import { GitHubEnvironmentServerClient } from './gitHubEnvironmentServerClient.js';
 import { LoadClientCertificatesExtensionMethod, type IAgentHostClientCertificatesProvider } from '../common/clientCertificatesProtocol.js';
 import { AgentHostClientCertificatesCapabilityMetaKey } from '../common/meta/agentHostClientCertificatesMeta.js';
 import { ClientProxyChangedExtensionMethod, LookupClientProxyBasicAuthorizationExtensionMethod, lookupClientProxyBasicAuthorizationParamsValidator, LookupClientProxyKerberosAuthorizationExtensionMethod, lookupClientProxyKerberosAuthorizationParamsValidator, ResolveClientProxyExtensionMethod, resolveClientProxyParamsValidator, type IAgentHostClientProxyProvider } from '../common/clientProxyProtocol.js';
@@ -205,6 +208,7 @@ function isConnectionClosedError(error: unknown): boolean {
 }
 
 interface IRemoteAgentHostExtensionNotificationMap {
+	[gitHubEnvironmentServerMethod]: { params: GitHubEnvironmentServerFrame };
 	'setClientManagedSettingsPermissions': { params: { permissions: IAgentHostManagedSettingsPermissions } };
 	[ClientForwardingDataNotification]: { params: { connection: number; data: string } };
 	[ClientForwardingCloseNotification]: { params: { connection: number } };
@@ -405,6 +409,7 @@ export class AgentHostProtocolClient extends Disposable implements IAgentConnect
 		bufferedBytes: number;
 	}>();
 	private readonly _tcpBudget = new AgentHostTcpBudget();
+	private readonly _environmentServer = this._register(new MutableDisposable<GitHubEnvironmentServerClient>());
 	private readonly _channelScheduler = this._register(new MutableDisposable<AgentHostChannelScheduler>());
 	private _mcpAuthenticationHandler: ((request: IAgentHostMcpAuthenticationRequest) => Promise<boolean>) | undefined;
 	private readonly _recentFoldersProviders = new Set<() => readonly URI[]>();
@@ -883,6 +888,10 @@ export class AgentHostProtocolClient extends Disposable implements IAgentConnect
 			this._connectionOperation = 'recover';
 		}
 		this._state = next;
+		if (next.kind !== AgentHostClientState.Connected) {
+			this._environmentServer.value?.close();
+			this._environmentServer.clear();
+		}
 		if (next.kind === AgentHostClientState.Connected) {
 			this._firstSessionRequestPending = true;
 			this._firstSessionOpenPending = true;
@@ -3942,6 +3951,10 @@ export class AgentHostProtocolClient extends Disposable implements IAgentConnect
 	}
 
 	private _handleNotification(notification: JsonRpcNotification): void {
+		if (notification.method === gitHubEnvironmentServerMethod) {
+			this._environmentServer.value?.receive(notification.params);
+			return;
+		}
 		const msg = notification as AhpNotification;
 		if (notification.method === ClientForwardingDataNotification) {
 			const { content } = clientForwardingDataParamsValidator.validate(notification.params);
@@ -4014,6 +4027,7 @@ export class AgentHostProtocolClient extends Disposable implements IAgentConnect
 				if (msg.method === 'auth/required' && this._isWebPubSubRelay()
 					&& isAhpRootChannel(msg.params.channel) && msg.params.reason === AuthRequiredReason.Expired
 					&& msg.params.resource.resource === this._initialAuthenticationResource && !this._expiredRelayAuthentication) {
+					this._environmentServer.clear();
 					const pendingTurns = this._subscriptionManager.getPendingActions().filter(p => p.action.type === ActionType.ChatTurnStarted).map(p => p.clientSeq);
 					this._expiredRelayAuthentication = { transport: this._transport, resource: msg.params.resource.resource, pendingTurns: new Set(pendingTurns), unsentTurns: new Set() };
 					this._markSubscriptionsAwaitingRestore([]);
@@ -4482,6 +4496,28 @@ export class AgentHostProtocolClient extends Disposable implements IAgentConnect
 			}
 		}
 		this._transport.send(message);
+	}
+
+	async acquireGitHubEnvironmentServer(lifetime: CancellationToken) {
+		CancellationToken.throwIfCanceled(lifetime);
+		if (this.clientConnectionKind !== AgentHostClientConnectionKind.MissionControl || this._state.kind !== AgentHostClientState.Connected
+			|| isPassiveRelayConnection(this._authenticationHandshake) || !supportsGitHubEnvironmentServer(this._authenticationHandshake?._meta)) {
+			return undefined;
+		}
+		const transport = this._transport;
+		const binding = this._environmentServer.value = new GitHubEnvironmentServerClient(frame => {
+			// Never put editor traffic into the reconnect outbox.
+			if (this._state.kind === AgentHostClientState.Connected && this._transport === transport) {
+				this._sendExtensionNotification(gitHubEnvironmentServerMethod, frame);
+			}
+		});
+		try {
+			await binding.bind(lifetime);
+			return binding.server;
+		} catch (error) {
+			binding.dispose();
+			throw error;
+		}
 	}
 
 	async openTcpConnection(target: { host: string; port: number }): Promise<IAgentHostTcpConnection> {

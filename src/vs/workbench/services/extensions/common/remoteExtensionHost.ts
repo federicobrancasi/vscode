@@ -151,7 +151,10 @@ export class RemoteExtensionHost extends Disposable implements IExtensionHost {
 				}));
 
 				protocol.onSocketClose(() => {
-					if (this._isExtensionDevHost) {
+					// A local resolver under development must survive a transient disconnect of the remote it resolves.
+					const kinds = this._environmentService.extensionDevelopmentKind;
+					const localOnly = kinds?.length === 1 && (kinds[0] === 'ui' || kinds[0] === 'web');
+					if (this._isExtensionDevHost && !localOnly) {
 						this._onExtHostConnectionLost(reconnectionToken);
 					}
 				});

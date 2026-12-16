@@ -1583,6 +1583,21 @@ export interface IAgentModelResponseRun {
 	run(onAction: (action: AgentModelResponseOutputAction) => void, token: CancellationToken): Promise<ModelResponseCompletedLifecycleState>;
 }
 
+/** One authorized VS Code Server endpoint, withdrawn when the host revokes access. */
+export interface IGitHubEnvironmentServer {
+	/** Ephemeral handshake token for this VS Code Server only, never an account credential. Replace or withdraw the capability when it rotates or expires. */
+	readonly connectionToken: string;
+	/** Opens a fresh, ordered stream to this server only. Disposal must settle pending reads and writes. */
+	openStream(token: CancellationToken): Promise<IGitHubEnvironmentServerStream>;
+}
+
+export interface IGitHubEnvironmentServerStream extends IDisposable {
+	read(): Promise<VSBuffer | undefined>;
+	write(data: VSBuffer): Promise<void>;
+	drain(): Promise<void>;
+	end(): Promise<void>;
+}
+
 /**
  * Consumer-facing connection to an agent host. Session handlers, terminal
  * contributions, and other features program against this interface.
@@ -1612,6 +1627,8 @@ export interface IAgentConnection extends Partial<IAgentHostCustomizationManagem
 	listPluginInstallations?(provider: AgentProvider, session?: URI, chat?: URI): Promise<readonly IAgentPluginInstallation[]>;
 	/** Opens a private, non-resumable stream in the connected host's network. */
 	openTcpConnection?(target: { host: string; port: number }): Promise<IAgentHostTcpConnection>;
+	/** Request a revocable server binding only for an explicit editor resolution, never for chat discovery. */
+	acquireGitHubEnvironmentServer?(lifetime: CancellationToken): Promise<IObservable<IGitHubEnvironmentServer | undefined> | undefined>;
 	/**
 	 * Runs one model call outside any chat (AHP `createModelResponse`) and resolves with the response's final state.
 	 * Only name a model whose `modelResponses` the host advertises. `onDidChange` receives each state as the response

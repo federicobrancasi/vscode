@@ -6,11 +6,12 @@
 import { ExtHostManagedSocketsShape, MainContext, MainThreadManagedSocketsShape } from './extHost.protocol.js';
 import { createDecorator } from '../../../platform/instantiation/common/instantiation.js';
 import * as vscode from 'vscode';
-import { Disposable, DisposableStore, toDisposable } from '../../../base/common/lifecycle.js';
+import { onUnexpectedExternalError } from '../../../base/common/errors.js';
+import { Disposable, DisposableStore, IDisposable, toDisposable } from '../../../base/common/lifecycle.js';
 import { IExtHostRpcService } from './extHostRpcService.js';
 import { VSBuffer } from '../../../base/common/buffer.js';
 
-export interface IExtHostManagedSockets extends ExtHostManagedSocketsShape {
+export interface IExtHostManagedSockets extends ExtHostManagedSocketsShape, IDisposable {
 	setFactory(socketFactoryId: number, makeConnection: () => Thenable<vscode.ManagedMessagePassing>): void;
 	/**
 	 * Opens a managed connection in-process using the currently registered
@@ -18,6 +19,11 @@ export interface IExtHostManagedSockets extends ExtHostManagedSocketsShape {
 	 * browser tunnel proxy). There is only ever one active remote per window, so
 	 * the latest factory is the correct one to dial; this avoids depending on a
 	 * factory id that can lag connection-data updates by a renderer round-trip.
+	 *
+	 * The caller owns the returned connection. The promise rejects when no
+	 * factory is registered, or when the factory is replaced or the service is
+	 * disposed before the connection is made; a connection that arrives late is
+	 * ended instead of returned.
 	 */
 	makeConnection(): Promise<vscode.ManagedMessagePassing>;
 	readonly _serviceBrand: undefined;
@@ -32,6 +38,7 @@ export class ExtHostManagedSockets implements IExtHostManagedSockets {
 	private _remoteSocketIdCounter = 0;
 	private _factory: ManagedSocketFactory | null = null;
 	private readonly _managedRemoteSockets: Map<number, ManagedSocket> = new Map();
+	private _isDisposed = false;
 
 	constructor(
 		@IExtHostRpcService extHostRpc: IExtHostRpcService,
@@ -40,45 +47,44 @@ export class ExtHostManagedSockets implements IExtHostManagedSockets {
 	}
 
 	setFactory(socketFactoryId: number, makeConnection: () => Thenable<vscode.ManagedMessagePassing>): void {
-		// Terminate all previous sockets
-		for (const socket of this._managedRemoteSockets.values()) {
-			// calling dispose() will lead to it removing itself from the map
-			socket.dispose();
+		if (this._isDisposed) {
+			return;
 		}
-		// Unregister previous factory
-		if (this._factory) {
-			this._proxy.$unregisterSocketFactory(this._factory.socketFactoryId);
-		}
+
+		this._clearFactory();
 
 		this._factory = new ManagedSocketFactory(socketFactoryId, makeConnection);
 		this._proxy.$registerSocketFactory(this._factory.socketFactoryId);
 	}
 
-	makeConnection(): Promise<vscode.ManagedMessagePassing> {
-		if (!this._factory) {
+	async makeConnection(): Promise<vscode.ManagedMessagePassing> {
+		const factory = this._factory;
+		if (!factory) {
 			throw new Error('No managed socket factory registered');
 		}
-		return Promise.resolve(this._factory.makeConnection());
+		return this._connect(factory);
 	}
 
 	async $openRemoteSocket(socketFactoryId: number): Promise<number> {
-		if (!this._factory || this._factory.socketFactoryId !== socketFactoryId) {
+		const factory = this._factory;
+		if (!factory || factory.socketFactoryId !== socketFactoryId) {
 			throw new Error(`No socket factory with id ${socketFactoryId}`);
 		}
 
 		const id = (++this._remoteSocketIdCounter);
-		const socket = await this._factory.makeConnection();
+		const socket = await this._connect(factory);
 		const disposable = new DisposableStore();
-		this._managedRemoteSockets.set(id, new ManagedSocket(id, socket, disposable));
+		const managedSocket = new ManagedSocket(id, socket, disposable);
+		this._managedRemoteSockets.set(id, managedSocket);
 
 		disposable.add(toDisposable(() => this._managedRemoteSockets.delete(id)));
 		disposable.add(socket.onDidEnd(() => {
 			this._proxy.$onDidManagedSocketEnd(id);
-			disposable.dispose();
+			managedSocket.dispose();
 		}));
 		disposable.add(socket.onDidClose(e => {
 			this._proxy.$onDidManagedSocketClose(id, e?.stack ?? e?.message);
-			disposable.dispose();
+			managedSocket.dispose();
 		}));
 		disposable.add(socket.onDidReceiveMessage(e => this._proxy.$onDidManagedSocketHaveData(id, VSBuffer.wrap(e))));
 
@@ -99,6 +105,51 @@ export class ExtHostManagedSockets implements IExtHostManagedSockets {
 
 	async $remoteSocketDrain(socketId: number): Promise<void> {
 		await this._managedRemoteSockets.get(socketId)?.actual.drain?.();
+	}
+
+	dispose(): void {
+		if (this._isDisposed) {
+			return;
+		}
+		this._isDisposed = true;
+		this._clearFactory();
+	}
+
+	private async _connect(factory: ManagedSocketFactory): Promise<vscode.ManagedMessagePassing> {
+		const socket = await factory.makeConnection();
+		if (this._factory !== factory) {
+			// The factory was replaced or the service was disposed while connecting.
+			// Nobody can use the connection anymore, so release it.
+			endSocket(socket);
+			throw new Error(`Socket factory with id ${factory.socketFactoryId} is no longer active`);
+		}
+		return socket;
+	}
+
+	/**
+	 * Terminates all sockets of the current factory and unregisters it.
+	 */
+	private _clearFactory(): void {
+		for (const socket of [...this._managedRemoteSockets.values()]) {
+			// Dispose first, which removes the socket from the map and its listeners,
+			// so that events which `end()` emits are not forwarded as well
+			socket.dispose();
+			endSocket(socket.actual);
+			this._proxy.$onDidManagedSocketClose(socket.socketId, undefined);
+		}
+
+		if (this._factory) {
+			this._proxy.$unregisterSocketFactory(this._factory.socketFactoryId);
+			this._factory = null;
+		}
+	}
+}
+
+function endSocket(socket: vscode.ManagedMessagePassing): void {
+	try {
+		socket.end();
+	} catch (err) {
+		onUnexpectedExternalError(err);
 	}
 }
 

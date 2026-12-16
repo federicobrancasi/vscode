@@ -17,6 +17,7 @@ import { ILogService } from '../../log/common/log.js';
 import { AnswerShellAuthenticationExtensionMethod, RegisterGitHubEnvironmentExtensionMethod } from './agentHostExtensionProtocol.js';
 import { AHP_CANVAS_SCHEME } from './canvasUri.js';
 import { ClientForwardingDataNotification, ClientGitCredentialExtensionMethod } from './clientForwardingProtocol.js';
+import { gitHubEnvironmentServerMethod } from './gitHubEnvironmentServerProtocol.js';
 import { redactAgentPermissionFeedback } from './meta/agentPermissionResponseMeta.js';
 import { AddMcpServerConfigurationMethod, ApplyCustomizationInstallationMethod } from './agentHostCatalogManagement.js';
 
@@ -80,10 +81,16 @@ const MAX_LOG_LINE_LENGTH = 1024 * 1024;
 // length. Generous enough to keep messages useful for debugging.
 const MAX_LOGGED_STRING_LENGTH = 16 * 1024;
 const REDACTED_CANVAS_SOURCE = '<redacted canvas source>';
+const REDACTED_GITHUB_ENVIRONMENT_SERVER_FRAME = '<redacted github environment server frame>';
 const REDACTED_PERMISSION_FEEDBACK = '<redacted permission feedback>';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null;
+}
+
+/** Whether a protocol message must be excluded from optional AHP JSONL transcripts. */
+export function isExcludedAhpLogMessage(message: unknown): boolean {
+	return isRecord(message) && message.method === gitHubEnvironmentServerMethod;
 }
 
 /** Serializes writes and bounds a logical host's history across connection generations. */
@@ -171,7 +178,7 @@ export class AhpJsonlLogger extends Disposable {
 	}
 
 	log(message: object, dir: AhpLogDirection, byteLength?: number): void {
-		if (this._budget.exhausted || this._options.isEnabled?.() === false || this._isLogInspection(message, dir)) {
+		if (this._budget.exhausted || this._options.isEnabled?.() === false || isExcludedAhpLogMessage(message) || this._isLogInspection(message, dir)) {
 			return;
 		}
 		if (this._pendingBytes >= this._maxPendingBytes) {
@@ -453,6 +460,13 @@ function _ahpReplacer(this: unknown, _key: string, value: unknown): unknown {
 		return '<redacted>';
 	}
 	if (isRecord(value)) {
+		if (value.method === gitHubEnvironmentServerMethod) {
+			return {
+				...(value.jsonrpc === '2.0' ? { jsonrpc: '2.0' } : {}),
+				method: gitHubEnvironmentServerMethod,
+				params: REDACTED_GITHUB_ENVIRONMENT_SERVER_FRAME,
+			};
+		}
 		if ((value.method === AddMcpServerConfigurationMethod || value.method === ApplyCustomizationInstallationMethod) && isRecord(value.params)) {
 			return { ...value, params: { provider: value.params.provider, content: '<redacted customization mutation>' } };
 		}

@@ -44,6 +44,8 @@ import { SetSessionMcpServerEnabledMethod, type IAgentHostCustomizationManagemen
 import type { IAgentHostCatalogManagementCommandMap } from './agentHostCatalogManagement.js';
 import { AgentHostPluginManagementCapability, AgentHostSessionMcpEnablementCapability } from './meta/agentHostCustomizationManagementMeta.js';
 import { AgentHostGitHubEnvironmentCapabilityMetaKey, type IAgentHostGitHubEnvironmentStatus } from './meta/agentHostGitHubEnvironmentMeta.js';
+import { GitHubEnvironmentServerCapabilityMetaKey } from './meta/gitHubEnvironmentServerMeta.js';
+import { gitHubEnvironmentServerMethod, type GitHubEnvironmentServerFrame } from './gitHubEnvironmentServerProtocol.js';
 import { AgentHostDevTunnelCapabilityMetaKey, type IAgentHostDevTunnel, type IAgentHostDevTunnelStatus } from './meta/agentHostDevTunnelMeta.js';
 import { AgentHostBuildMetaKey, AgentHostUpgradeMethodCapabilityMetaKey, type IAgentHostBuild } from './meta/agentHostUpgradeMeta.js';
 import type { IAgentDecisionsRequest, IAgentDecisionsResult } from './agentDecisions.js';
@@ -281,6 +283,7 @@ export interface IAgentHostExtensionInitializeResultMeta extends Record<string, 
 	readonly [AgentHostSessionMcpEnablementCapability]?: true;
 	/** Present when this direct client may register the host as a GitHub environment; the host's current status. */
 	readonly [AgentHostGitHubEnvironmentCapabilityMetaKey]?: IAgentHostGitHubEnvironmentStatus;
+	readonly [GitHubEnvironmentServerCapabilityMetaKey]?: 1;
 	/** Present when this relay client may ask the host to also share itself through a Dev Tunnel; the host's current status. */
 	readonly [AgentHostDevTunnelCapabilityMetaKey]?: IAgentHostDevTunnelStatus;
 	/** Present when a managing VS Code CLI can update this server; the method to request it. */
@@ -611,6 +614,7 @@ export interface IAgentHostExtensionCommandMap extends IAgentHostCustomizationMa
 }
 
 export interface IAgentHostExtensionNotificationMap {
+	[gitHubEnvironmentServerMethod]: GitHubEnvironmentServerFrame;
 	[ArtifactIntegrationUpdateNotification]: ArtifactIntegrationUpdate;
 	[GitHubEnvironmentChangedNotification]: IAgentHostGitHubEnvironmentStatus;
 	[DevTunnelChangedNotification]: IAgentHostDevTunnelStatus;

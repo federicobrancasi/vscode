@@ -1293,6 +1293,21 @@ export interface ExtHostWebviewViewsShape {
 	$disposeWebviewView(webviewHandle: WebviewHandle): void;
 }
 
+export interface IGitHubEnvironmentResolutionDto {
+	readonly resolution: number;
+	readonly connectionToken: string;
+}
+
+export interface MainThreadGitHubEnvironmentResolverShape extends IDisposable {
+	$resolve(authority: string, token: CancellationToken): Promise<IGitHubEnvironmentResolutionDto>;
+	$openStream(resolution: number): Promise<number>;
+	$read(id: number): Promise<VSBuffer | undefined>;
+	$write(id: number, data: VSBuffer): Promise<void>;
+	$drain(id: number): Promise<void>;
+	$end(id: number): Promise<void>;
+	$close(id: number): void;
+}
+
 export interface MainThreadManagedSocketsShape extends IDisposable {
 	$registerSocketFactory(socketFactoryId: number): Promise<void>;
 	$unregisterSocketFactory(socketFactoryId: number): Promise<void>;
@@ -4323,6 +4338,7 @@ export const MainContext = {
 	MainThreadTheming: createProxyIdentifier<MainThreadThemingShape>('MainThreadTheming'),
 	MainThreadTunnelService: createProxyIdentifier<MainThreadTunnelServiceShape>('MainThreadTunnelService'),
 	MainThreadManagedSockets: createProxyIdentifier<MainThreadManagedSocketsShape>('MainThreadManagedSockets'),
+	MainThreadGitHubEnvironmentResolver: createProxyIdentifier<MainThreadGitHubEnvironmentResolverShape>('MainThreadGitHubEnvironmentResolver'),
 	MainThreadBrowserTunnelProxy: createProxyIdentifier<MainThreadBrowserTunnelProxyShape>('MainThreadBrowserTunnelProxy'),
 	MainThreadTimeline: createProxyIdentifier<MainThreadTimelineShape>('MainThreadTimeline'),
 	MainThreadChatArtifactIntegrations: createProxyIdentifier<MainThreadChatArtifactIntegrationsShape>('MainThreadChatArtifactIntegrations'),

@@ -61,6 +61,7 @@ export class MissionControlEnvironmentService extends Disposable implements IMis
 	private _generation = 0;
 	private _refreshGeneration = 0;
 	private _initializing: Promise<void> | undefined;
+	private _initializingAccount: string | undefined;
 	private readonly _connects = this._register(new DisposableMap<string, CancellationTokenSource>());
 	private readonly _pendingConnects = new Map<string, Promise<void>>();
 	private readonly _discoveryCancellation = this._register(new MutableDisposable<CancellationTokenSource>());
@@ -83,7 +84,12 @@ export class MissionControlEnvironmentService extends Disposable implements IMis
 		super();
 		this._register(toDisposable(() => this._withdraw()));
 		this._register(_api.onDidChangeAccount(account => {
-			if (account !== this._accountKey) {
+			// Activating the provider for the first lookup can announce that very account before the lookup returns.
+			if (this._initializing && !this._accountKey && account && (!this._initializingAccount || this._initializingAccount === account)) {
+				this._initializingAccount = account;
+				return;
+			}
+			if (account !== (this._accountKey ?? this._initializingAccount)) {
 				this._withdraw();
 				void this.refresh(CancellationToken.None).catch(error => this._reportBackgroundError(error));
 			}
@@ -177,6 +183,7 @@ export class MissionControlEnvironmentService extends Disposable implements IMis
 			void promise.finally(() => {
 				if (this._initializing === promise) {
 					this._initializing = undefined;
+					this._initializingAccount = undefined;
 				}
 			}).catch(error => this._reportBackgroundError(error));
 		}
@@ -187,6 +194,9 @@ export class MissionControlEnvironmentService extends Disposable implements IMis
 		const account = await this._api.getAccountKey();
 		const own = account ? await this._local.getMissionControlEnvironmentId?.() : undefined;
 		this._checkGeneration(generation);
+		if (this._initializingAccount && this._initializingAccount !== account) {
+			throw new CancellationError();
+		}
 		if (account !== this._accountKey) {
 			this._withdraw();
 			this._accountKey = account;
@@ -487,6 +497,7 @@ export class MissionControlEnvironmentService extends Disposable implements IMis
 		this._discoveryCancellation.value?.cancel();
 		this._discoveryCancellation.clear();
 		this._initializing = undefined;
+		this._initializingAccount = undefined;
 		for (const host of this.hosts.get()) {
 			this._cancelConnect(host.id);
 			void this._connections.disconnect(host.id).catch(error => this._log.error('Failed to withdraw Mission Control host', error));

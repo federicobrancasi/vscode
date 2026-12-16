@@ -1,0 +1,70 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+import { isUUID } from '../../../base/common/uuid.js';
+
+export const gitHubEnvironmentServerMethod = 'vscode/githubEnvironmentServer/frame';
+export const gitHubEnvironmentFrameBytes = 16 * 1024;
+export const gitHubEnvironmentWindowBytes = 512 * 1024;
+export const gitHubEnvironmentMaxStreams = 8;
+
+/** Offsets and credit count decoded bytes, not relay envelopes or acknowledgements. */
+export type GitHubEnvironmentStreamFrame =
+	| { readonly kind: 'data'; readonly stream: number; readonly offset: number; readonly data: string }
+	| { readonly kind: 'credit'; readonly stream: number; readonly consumed: number }
+	| { readonly kind: 'end' | 'reset'; readonly stream: number };
+
+export type GitHubEnvironmentServerFrame = { readonly binding: string } & (
+	| { readonly kind: 'bind' }
+	| { readonly kind: 'bound'; readonly connectionToken: string; readonly expiresAt: number }
+	| { readonly kind: 'revoke' }
+	| { readonly kind: 'open'; readonly stream: number }
+	| { readonly kind: 'ready'; readonly stream: number }
+	| GitHubEnvironmentStreamFrame
+);
+
+function isOffset(value: unknown): value is number {
+	return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isFrameObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function readGitHubEnvironmentServerFrame(value: unknown): GitHubEnvironmentServerFrame | undefined {
+	if (!isFrameObject(value) || typeof value.binding !== 'string' || !isUUID(value.binding)) {
+		return undefined;
+	}
+	const { binding, kind } = value;
+	if (kind === 'bind' || kind === 'revoke') {
+		return { binding, kind };
+	}
+	if (kind === 'bound' && typeof value.connectionToken === 'string' && /^[0-9A-Za-z_-]{1,1024}$/.test(value.connectionToken) && isOffset(value.expiresAt)) {
+		return { binding, kind, connectionToken: value.connectionToken, expiresAt: value.expiresAt };
+	}
+	if (!isOffset(value.stream) || value.stream === 0) {
+		return undefined;
+	}
+	const stream = value.stream;
+	switch (kind) {
+		case 'open':
+		case 'ready':
+		case 'end':
+		case 'reset':
+			return { binding, kind, stream };
+		case 'data':
+			if (isOffset(value.offset) && typeof value.data === 'string'
+				&& value.data.length > 0 && value.data.length <= 4 * Math.ceil(gitHubEnvironmentFrameBytes / 3)) {
+				return { binding, kind, stream, offset: value.offset, data: value.data };
+			}
+			break;
+		case 'credit':
+			if (isOffset(value.consumed)) {
+				return { binding, kind, stream, consumed: value.consumed };
+			}
+			break;
+	}
+	return undefined;
+}

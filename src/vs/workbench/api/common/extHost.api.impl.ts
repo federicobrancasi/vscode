@@ -13,10 +13,11 @@ import { Schemas, matchesScheme } from '../../../base/common/network.js';
 import Severity from '../../../base/common/severity.js';
 import { URI } from '../../../base/common/uri.js';
 import { TextEditorCursorStyle } from '../../../editor/common/config/editorOptions.js';
+import { localize } from '../../../nls.js';
 import { score, targetsNotebooks } from '../../../editor/common/languageSelector.js';
 import * as languageConfiguration from '../../../editor/common/languages/languageConfiguration.js';
 import { OverviewRulerLane } from '../../../editor/common/model.js';
-import { ExtensionError, ExtensionIdentifierSet, IExtensionDescription } from '../../../platform/extensions/common/extensions.js';
+import { ExtensionError, ExtensionIdentifier, ExtensionIdentifierSet, IExtensionDescription } from '../../../platform/extensions/common/extensions.js';
 import * as files from '../../../platform/files/common/files.js';
 import { ServicesAccessor } from '../../../platform/instantiation/common/instantiation.js';
 import { ILogService, ILoggerService, LogLevel } from '../../../platform/log/common/log.js';
@@ -68,6 +69,7 @@ import { ExtHostFileSystem } from './extHostFileSystem.js';
 import { IExtHostConsumerFileSystem } from './extHostFileSystemConsumer.js';
 import { ExtHostFileSystemEventService, FileSystemWatcherCreateOptions } from './extHostFileSystemEventService.js';
 import { IExtHostFileSystemInfo } from './extHostFileSystemInfo.js';
+import { resolveGitHubEnvironment } from './extHostGitHubEnvironmentResolver.js';
 import { IExtHostInitDataService } from './extHostInitDataService.js';
 import { ExtHostInteractive } from './extHostInteractive.js';
 import { ExtHostLabelService } from './extHostLabelService.js';
@@ -1445,6 +1447,14 @@ export function createApiFactoryAndRegisterActors(accessor: ServicesAccessor): I
 			registerRemoteAuthorityResolver: (authorityPrefix: string, resolver: vscode.RemoteAuthorityResolver) => {
 				checkProposedApiEnabled(extension, 'resolvers');
 				return extensionService.registerRemoteAuthorityResolver(authorityPrefix, resolver);
+			},
+			resolveGitHubEnvironment: (authority, token) => {
+				checkProposedApiEnabled(extension, 'gitHubEnvironmentResolver');
+				checkProposedApiEnabled(extension, 'resolvers');
+				if (!extension.isUnderDevelopment || !ExtensionIdentifier.equals(extension.identifier, 'ms-vscode.remote-server')) {
+					throw new Error(localize('ghenv.resolverOnly', "Only a development build of Remote - Tunnels can resolve GitHub Environments."));
+				}
+				return resolveGitHubEnvironment(rpcProtocol.getProxy(MainContext.MainThreadGitHubEnvironmentResolver), authority, token);
 			},
 			registerResourceLabelFormatter: (formatter: vscode.ResourceLabelFormatter) => {
 				checkProposedApiEnabled(extension, 'resolvers');

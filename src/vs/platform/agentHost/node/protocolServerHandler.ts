@@ -88,6 +88,10 @@ import { ActionEnvelope, ActionType, INotification, ProtocolActionEnvelope, isAn
 import { AutomationTargetKind, type AutomationDefinition, type AutomationSessionTemplate } from '../common/state/protocol/channels-automation/state.js';
 import { compareProtocolVersions, isActionKnownToVersion, PROTOCOL_VERSION } from '../common/state/protocol/version/registry.js';
 import { AgentHostTcpBudget } from '../common/agentHostTcpConnection.js';
+import { gitHubEnvironmentServerMethod, readGitHubEnvironmentServerFrame, type GitHubEnvironmentServerFrame } from '../common/gitHubEnvironmentServerProtocol.js';
+import { GitHubEnvironmentServerCapabilityMetaKey } from '../common/meta/gitHubEnvironmentServerMeta.js';
+import { GitHubEnvironmentServerHost, isGitHubEnvironmentServerLane, isUsableGitHubEnvironmentServerGrant, type IGitHubEnvironmentServerGrant } from './gitHubEnvironmentServerHost.js';
+import type { IObservable } from '../../../base/common/observable.js';
 import { agentHostStateReceiveLimits, negotiateChannelFlowControl } from '../common/agentHostChannel.js';
 import { ChannelRecoveryKind, type ChannelFlowControl, type ResumedChannelSubscription } from '../common/state/protocol/common/state.js';
 import { AgentHostConnectionChannels } from './agentHostConnectionChannels.js';
@@ -530,6 +534,8 @@ interface IConnectedClient {
 	devContainers?: DevContainerAgentHostProtocol;
 	/** Delivers the client's forwarding notifications while the agent host forwards its agents. */
 	forwarding?: { readonly onData: Emitter<{ readonly connection: number; readonly data: VSBuffer }>; readonly onClose: Emitter<number> };
+	/** Created by this connection's first GitHub Environment server bind; never carried across connections. */
+	gitHubEnvironmentServer?: GitHubEnvironmentServerHost;
 	readonly clientId: string;
 	readonly clientInfo: Implementation | undefined;
 	/** Replaced when the client reports a new assignment context. */
@@ -772,6 +778,11 @@ export interface IProtocolServerConfig {
 	 * client. Never offered to direct clients.
 	 */
 	readonly devTunnel?: IProtocolServerDevTunnel;
+	/**
+	 * Experimental VS Code Server access for authenticated, writable Mission Control lanes of the grant's owner. Absent
+	 * unless the listener's composition opts in; never offered to direct, passive or other relay clients.
+	 */
+	readonly gitHubEnvironmentServer?: IObservable<IGitHubEnvironmentServerGrant | undefined>;
 	/** The build advertised with the upgrade method. Defaults to this process's build. */
 	readonly build?: IAgentHostBuild;
 }
@@ -1205,6 +1216,65 @@ export class ProtocolServerHandler extends Disposable implements IAgentHostClien
 		return devTunnel && this._servesDevTunnel(transport) ? { [AgentHostDevTunnelCapabilityMetaKey]: devTunnel.status } : {};
 	}
 
+	/** Only writable Mission Control lanes of an opted-in listener; the owner and credential are checked per binding. */
+	private _servesGitHubEnvironmentServer(transport: IProtocolTransport): boolean {
+		return !!this._config.gitHubEnvironmentServer && !this._config.relayRoots
+			&& transport.clientConnectionKind === AgentHostClientConnectionKind.MissionControl
+			&& transport.relayClientId !== undefined && transport.relayPassive === false;
+	}
+
+	/** Advertises protocol support while a grant is configured. It carries no token and does not authorize a binding. */
+	private _getGitHubEnvironmentServerMeta(transport: IProtocolTransport): Pick<IAgentHostExtensionInitializeResultMeta, typeof GitHubEnvironmentServerCapabilityMetaKey> {
+		const grant = this._config.gitHubEnvironmentServer?.get();
+		return grant && isUsableGitHubEnvironmentServerGrant(grant) && this._servesGitHubEnvironmentServer(transport) ? { [GitHubEnvironmentServerCapabilityMetaKey]: 1 } : {};
+	}
+
+	private _receiveGitHubEnvironmentServerFrame(client: IConnectedClient, params: unknown): void {
+		const grant = this._config.gitHubEnvironmentServer;
+		if (!grant || client.disposables.isDisposed || !this._servesGitHubEnvironmentServer(client.transport) || client.transport.relayClientId !== client.clientId) {
+			return;
+		}
+		const frame = readGitHubEnvironmentServerFrame(params);
+		if (!frame) {
+			this._logService.trace('[ProtocolServer] Ignoring an invalid GitHub Environment server frame');
+			return;
+		}
+		if (!client.gitHubEnvironmentServer) {
+			if (frame.kind !== 'bind') {
+				return;
+			}
+			client.gitHubEnvironmentServer = client.disposables.add(new GitHubEnvironmentServerHost(grant, {
+				send: value => this._sendGitHubEnvironmentServerFrame(client, value),
+				captureAuthorization: candidate => this._captureGitHubEnvironmentServerAuthorization(client, candidate),
+				onDidChangeAuthorization: Event.any(client.transport.onDidRelayAuthenticationExpire ?? Event.None, this.onDidChangeConnectedClients),
+			}));
+		}
+		client.gitHubEnvironmentServer.receive(frame);
+	}
+
+	private _sendGitHubEnvironmentServerFrame(client: IConnectedClient, frame: GitHubEnvironmentServerFrame): void {
+		if (client.disposables.isDisposed) {
+			throw new Error('The connection is closed');
+		}
+		client.channels.send({ jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: frame });
+	}
+
+	/** Requires the client's active, authenticated, writable lane of the grant's owner, within its current credential. */
+	private _captureGitHubEnvironmentServerAuthorization(client: IConnectedClient, grant: IGitHubEnvironmentServerGrant): () => void {
+		const check = () => {
+			if (client.disposables.isDisposed || this._getActiveClient(client.clientId) !== client
+				|| !this._servesGitHubEnvironmentServer(client.transport) || !isGitHubEnvironmentServerLane(client.transport, client.clientId, grant)) {
+				throw new ProtocolError(AhpErrorCodes.PermissionDenied, 'GitHub Environment server access is not authorized on this connection');
+			}
+		};
+		check();
+		const checkRelay = this._captureRelayAuthorization(client);
+		return () => {
+			check();
+			checkRelay();
+		};
+	}
+
 	/** The capabilities whose status can change while a client connects, reported as of the response. */
 	private _getSharingMeta(transport: IProtocolTransport): Pick<IAgentHostExtensionInitializeResultMeta, typeof AgentHostGitHubEnvironmentCapabilityMetaKey | typeof AgentHostDevTunnelCapabilityMetaKey> {
 		return { ...this._getGitHubEnvironmentMeta(transport), ...this._getDevTunnelMeta(transport) };
@@ -1358,6 +1428,7 @@ export class ProtocolServerHandler extends Disposable implements IAgentHostClien
 						} : {}),
 						// Clients of a GitHub environment reach its host through a relay with root metadata.
 						...this._getDevTunnelMeta(transport),
+						...this._getGitHubEnvironmentServerMeta(transport),
 						...transport.relayHandshakeMeta,
 					} : {
 						...getAgentHostExtensionInitializeResultMeta(
@@ -1622,6 +1693,10 @@ export class ProtocolServerHandler extends Disposable implements IAgentHostClien
 
 	private _handleClientNotification(client: IConnectedClient, message: JsonRpcNotification): void {
 		const method: string = message.method;
+		if (method === gitHubEnvironmentServerMethod) {
+			this._receiveGitHubEnvironmentServerFrame(client, message.params);
+			return;
+		}
 		if (method === ClientAssignmentContextChangedNotification) {
 			const assignmentContext = readClientAssignmentContextChangedParams(message.params);
 			if (assignmentContext !== undefined) {
@@ -1766,7 +1841,7 @@ export class ProtocolServerHandler extends Disposable implements IAgentHostClien
 				&& !this._hasBaselineDebt(params.clientId, params.subscriptions);
 			const responsePromise = this._restoreReconnectSubscriptions(client, params, canReplay, views, sameViewPrincipal).then(result => {
 				// Notifications are not replayed, so a reconnecting client also needs the current GitHub environment and Dev Tunnel status.
-				const sharingMeta = this._getSharingMeta(transport);
+				const sharingMeta = { ...this._getSharingMeta(transport), ...this._getGitHubEnvironmentServerMeta(transport) };
 				return (transport.relayHandshakeMeta || Object.keys(sharingMeta).length > 0) && typeof result === 'object' && result !== null
 					? { ...result, _meta: { ...sharingMeta, ...transport.relayHandshakeMeta } }
 					: result;

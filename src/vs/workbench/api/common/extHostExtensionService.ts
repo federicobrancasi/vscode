@@ -272,6 +272,7 @@ export abstract class AbstractExtHostExtensionService extends Disposable impleme
 		// The tasks that hold an extension lock finish first: they still use the proxies, and an
 		// extension is only told to deactivate once its tasks have settled.
 		const extensionsDeactivated = this.$drainExtensionLocks().then(() => {
+			this._extHostManagedSockets.dispose();
 			// Invalidate all proxies
 			this._extHostContext.dispose();
 

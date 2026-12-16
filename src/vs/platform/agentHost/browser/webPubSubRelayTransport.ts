@@ -21,7 +21,7 @@ import { ILogService } from '../../log/common/log.js';
 import { AgentHostClientConnectionKind } from '../common/agentHostTelemetry.js';
 import { AnswerShellAuthenticationExtensionMethod } from '../common/agentHostExtensionProtocol.js';
 import { formatConnectionDiagnosticError, getConnectionDiagnosticError, type ConnectionCloseReason, type ConnectionHandshakeMethod, type ConnectionHandshakeState } from '../common/connectionDiagnostics.js';
-import { AhpJsonlLogger, getAhpLogByteLength } from '../common/ahpJsonlLogger.js';
+import { AhpJsonlLogger, getAhpLogByteLength, isExcludedAhpLogMessage } from '../common/ahpJsonlLogger.js';
 import { isJsonRpcResponse, type AhpServerNotification, type JsonRpcNotification, type JsonRpcRequest, type JsonRpcResponse, type ProtocolMessage } from '../common/state/sessionProtocol.js';
 import type { IClientTransport } from '../common/state/sessionTransport.js';
 import { Reassembler } from '../common/webPubSub/chunking.js';
@@ -570,7 +570,7 @@ export class WebPubSubRelayTransport extends Disposable implements IClientTransp
 	}
 
 	private _logProtocolMessage(message: ProtocolMessage | AhpServerNotification | JsonRpcNotification | JsonRpcResponse | JsonRpcRequest, direction: 'c2s' | 's2c'): void {
-		if (!this._options.ahpLogger) {
+		if (!this._options.ahpLogger || isExcludedAhpLogMessage(message)) {
 			return;
 		}
 		const logged = hasKey(message, { method: true, params: true }) && message.method === 'authenticate' && isObject(message.params)

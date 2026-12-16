@@ -1,0 +1,33 @@
+{
+	"name": "ghenv-probe",
+	"displayName": "GitHub Environment Probe",
+	"description": "Workspace-only verification fixture for ghenv integration tests",
+	"publisher": "fixture",
+	"version": "1.0.0",
+	"license": "MIT",
+	"private": true,
+	"engines": {
+		"vscode": "^1.100.0"
+	},
+	"extensionKind": [
+		"workspace"
+	],
+	"capabilities": {
+		"untrustedWorkspaces": {
+			"supported": "limited",
+			"description": "Limited to read-only verification in untrusted workspaces."
+		}
+	},
+	"activationEvents": [
+		"onStartupFinished"
+	],
+	"main": "./extension.cjs",
+	"contributes": {
+		"commands": [
+			{
+				"command": "ghenvProbe.check",
+				"title": "GitHub Environment: Verify Test Workspace"
+			}
+		]
+	}
+}

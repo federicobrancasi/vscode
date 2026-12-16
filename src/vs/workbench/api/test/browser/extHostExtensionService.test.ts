@@ -143,7 +143,9 @@ suite('ExtHostExtensionService - extension locks on termination', () => {
 				override dispose() { }
 			},
 			new class extends mock<IExtHostLocalizationService>() { },
-			new class extends mock<IExtHostManagedSockets>() { },
+			new class extends mock<IExtHostManagedSockets>() {
+				override dispose() { log.push('managed sockets are closed'); }
+			},
 			new class extends mock<IExtHostLanguageModels>() {
 				override createLanguageModelAccessInformation() {
 					return { onDidChange: Event.None, canSendRequest: () => undefined };
@@ -215,6 +217,7 @@ suite('ExtHostExtensionService - extension locks on termination', () => {
 			'--- the task proceeds',
 			`secret 'token' is stored`,
 			'task ends',
+			'managed sockets are closed',
 			'proxies are invalidated',
 			'deactivate is called',
 			'exit with code 0 after 0ms',
@@ -238,6 +241,7 @@ suite('ExtHostExtensionService - extension locks on termination', () => {
 			'task starts',
 			'--- terminate',
 			'task is told to wrap up',
+			'managed sockets are closed',
 			'proxies are invalidated',
 			`exit with code 0 after ${extensionHostTerminationBudgetMs}ms`,
 			`secret 'token' is lost`,
@@ -270,6 +274,7 @@ suite('ExtHostExtensionService - extension locks on termination', () => {
 			'task ends',
 			'locks are drained after 3000ms',
 			'--- terminate',
+			'managed sockets are closed',
 			'proxies are invalidated',
 			'deactivate is called',
 			`exit with code 0 after ${extensionHostTerminationBudgetMs}ms`,

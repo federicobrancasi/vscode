@@ -1,0 +1,10 @@
+{
+	"extends": "../../../src/tsconfig.base.json",
+	"compilerOptions": {
+		"noEmit": true,
+		"allowImportingTsExtensions": true,
+		"skipLibCheck": true,
+		"types": ["node", "trusted-types", "@webgpu/types", "wicg-file-system-access"]
+	},
+	"include": ["*.mts", "probe/*.cts", "../../../src/typings", "../../../src/vscode-dts/*.d.ts"]
+}
