@@ -20,9 +20,11 @@ export async function resolveGitHubEnvironment(proxy: MainThreadGitHubEnvironmen
 }
 
 class GitHubEnvironmentStream extends Disposable implements vscode.ManagedMessagePassing {
-	private readonly _data = this._register(new Emitter<Uint8Array>({ onDidAddFirstListener: () => {
-		this._reading ??= this._read();
-	} }));
+	private readonly _data = this._register(new Emitter<Uint8Array>({
+		onDidAddFirstListener: () => {
+			this._reading ??= this._read();
+		}
+	}));
 	readonly onDidReceiveMessage = this._data.event;
 	private readonly _close = this._register(new Emitter<Error | undefined>());
 	readonly onDidClose = this._close.event;
