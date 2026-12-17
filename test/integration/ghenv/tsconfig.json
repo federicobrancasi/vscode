@@ -6,5 +6,5 @@
 		"skipLibCheck": true,
 		"types": ["node", "trusted-types", "@webgpu/types", "wicg-file-system-access"]
 	},
-	"include": ["*.mts", "probe/*.cts", "../../../src/typings", "../../../src/vscode-dts/*.d.ts"]
+	"include": ["*.mts", "probe/*.cts", "../../../src/typings", "../../../src/vscode-dts/*.d.ts", "../../../src/vs/workbench/contrib/debug/common/debugProtocol.d.ts"]
 }

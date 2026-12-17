@@ -46,7 +46,16 @@ Chat access alone does not grant server access. The listener is off by default: 
 
 Treat these messages as confidential, including the server-specific handshake and data frames. This experimental contract is for local validation only. It does not establish an approved channel for live server authentication or protect application bytes from the service. Do not enable it on a live listener without an approved protection and revocation scheme, host consent, policy enforcement, service limits and compatible signed builds.
 
-The macOS fixture launches the source-built VS Code Server on a private socket and a disposable development editor. The browser run uses the local vscode.dev development workbench, installed Chrome and a local build of the extension without its optional Marketplace extension pack. Only the generated project is trusted for the workflow checks.
+For a headless check on Windows or macOS, use the checkout's pinned Node version and run these commands from the Core root after installing dependencies:
+
+```sh
+pnpm run build-fast --client-only
+node --import ./test/integration/ghenv/register.mts ./test/integration/ghenv/server.mts
+```
+
+The check starts a real VS Code Server on a generated local named pipe (Windows) or private Unix socket. It uses the Core resolver and managed socket handshake through the local service fixture, checks the server PID, verifies a file transfer in both directions, and waits for a separate extension host to report ready and exit. It does not need a desktop window, a packaged resolver extension, sign-in or sharing. It stops before activating workspace extensions, so it does not test editor features such as Git or debugging.
+
+The full macOS fixture launches the source-built VS Code Server on a private socket and a disposable development editor. The browser run uses the local vscode.dev development workbench, installed Chrome and a local build of the extension without its optional Marketplace extension pack. Only the generated project is trusted for the workflow checks.
 
 | Mode | What is exercised |
 |---|---|
