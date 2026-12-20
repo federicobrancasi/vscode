@@ -6,37 +6,59 @@
 import assert from 'node:assert/strict';
 import { DeferredPromise } from '../../../src/vs/base/common/async.js';
 import { DisposableStore, toDisposable } from '../../../src/vs/base/common/lifecycle.js';
-import { gitHubEnvironmentServerMethod, readGitHubEnvironmentServerFrame } from '../../../src/vs/platform/agentHost/common/gitHubEnvironmentServerProtocol.js';
-import { isJsonRpcNotification } from '../../../src/vs/platform/agentHost/common/state/sessionProtocol.js';
+import type { IGitHubEnvironmentServer } from '../../../src/vs/platform/agentHost/common/agentService.js';
 import { RELIABLE_JSON_SUBPROTOCOL } from '../../../src/vs/platform/agentHost/common/webPubSub/framing.js';
 import { MissionControlServerEndpoint } from '../../../src/vs/platform/agentHost/node/missionControl/missionControlServerEndpoint.js';
 import { installProtocolServer } from './protocol.mjs';
 import { createTestRelay } from './service.mjs';
 import { armTestOwner, testEndpoint, testOwner } from './owner.mjs';
 
+/** Count actual server sockets, not publish acknowledgements or stream IDs that restart on reconnect. */
+function recordEvidence(lane: string, endpoint: IGitHubEnvironmentServer): IGitHubEnvironmentServer {
+	let next = 0;
+	return {
+		connectionToken: endpoint.connectionToken,
+		async openStream(token) {
+			const socket = await endpoint.openStream(token);
+			const stream = ++next;
+			const seen = new Set<string>();
+			const record = (event: string) => {
+				if (!seen.has(event)) {
+					seen.add(event);
+					console.log('GHENV_FIXTURE', JSON.stringify({ lane, stream, event }));
+				}
+			};
+			record('open');
+			return {
+				async read() {
+					const data = await socket.read();
+					if (data?.byteLength) {
+						record('read');
+					}
+					return data;
+				},
+				async write(data) {
+					await socket.write(data);
+					record('write');
+				},
+				drain: () => socket.drain(),
+				end: () => socket.end(),
+				dispose: () => {
+					socket.dispose();
+					record('close');
+				}
+			};
+		}
+	};
+}
+
 /** The only connection across the editor test bridge is the outer Web PubSub socket. */
 export async function serviceBoundary(store: DisposableStore, path: string, token: string) {
 	const relay = await createTestRelay(store);
-	const { access, owner } = testOwner(store, relay, testEndpoint(store.add(new MissionControlServerEndpoint(path, token))));
+	const server = recordEvidence(relay.options.clientId, store.add(new MissionControlServerEndpoint(path, token)));
+	const { access, owner } = testOwner(store, relay, testEndpoint(server));
 	await armTestOwner(store, owner);
 	installProtocolServer(store, relay.server, { scopedRelayCredentials: true, gitHubEnvironmentServer: access });
-	store.add(relay.server.onConnection(lane => {
-		const seen = new Set<string>();
-		store.add(lane.onMessage(message => {
-			if (!isJsonRpcNotification(message) || String(message.method) !== gitHubEnvironmentServerMethod) {
-				return;
-			}
-			const frame = readGitHubEnvironmentServerFrame(message.params);
-			if (!frame || (frame.kind !== 'data' && frame.kind !== 'credit')) {
-				return;
-			}
-			const key = `${frame.stream}:${frame.kind}`;
-			if (!seen.has(key)) {
-				seen.add(key);
-				console.log('GHENV_FIXTURE', JSON.stringify({ id: frame.stream, direction: frame.kind === 'data' ? 'write' : 'read', ...relay.stats() }));
-			}
-		}));
-	}));
 	const { webSocketFactory, clientId, url, joinGroups, toHostGroup, groupValidation } = relay.options;
 	assert.ok(webSocketFactory);
 	const socket = webSocketFactory(url, RELIABLE_JSON_SUBPROTOCOL);

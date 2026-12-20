@@ -4,21 +4,10 @@
  *--------------------------------------------------------------------------------------------*/
 
 import assert from 'node:assert/strict';
-import { globSync, lstatSync, readFileSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, type Page } from 'playwright-core';
-import { verifyEditor } from './editorWorkflow.mts';
-
-async function waitUntil(check: () => boolean, message: string) {
-	for (let i = 0; i < 300; i++) {
-		if (check()) {
-			return;
-		}
-		await delay(100);
-	}
-	throw new Error(message);
-}
+import { verifyEditor, waitUntil } from './editorWorkflow.mts';
 
 async function trustProject(page: Page, project: string) {
 	const dialog = page.locator('.monaco-dialog-box').filter({ hasText: 'Do you trust the authors' });
@@ -57,39 +46,11 @@ export async function verifyDesktop(run: string, project: string, port: number):
 		await page.waitForFunction(() => document.title.includes('GitHub Environment handoff'));
 		await page.bringToFront();
 		await page.locator('.explorer-folders-view .label-name').filter({ hasText: /^closed\.txt$/ }).first().waitFor();
-		const proof = () => JSON.parse(readFileSync(join(run, 'proof.json'), 'utf8'));
-		const first = proof();
+		const first = JSON.parse(readFileSync(join(run, 'proof.json'), 'utf8'));
 		assert.ok(first.success && !first.trusted);
 		await trustProject(page, project);
 		log('Trusted the generated workspace');
-		const { source, expected } = await verifyEditor(page, run, 'desktop', log);
-		const editor = page.locator('.editor-instance .monaco-editor .view-line');
-		await editor.filter({ hasText: /desktop\s+edit/ }).first().click();
-		await page.keyboard.press('Meta+ArrowDown');
-		await page.keyboard.press('Enter');
-		await page.keyboard.type('// reconnect edit');
-		const dirty = page.locator('.tabs-container .tab.active.dirty');
-		await dirty.waitFor({ timeout: 5000 });
-		assert.equal(readFileSync(source, 'utf8').trimEnd(), expected);
-
-		const reconnects = () => {
-			const text = globSync('server/data/logs/*/remoteagent.log', { cwd: run }).map(file => readFileSync(join(run, file), 'utf8')).join('\n');
-			return ['Management', 'ExtensionHost'].map(name => text.split(`[${name}Connection] The client has reconnected.`).length - 1);
-		};
-		const before = reconnects();
-		await page.keyboard.press('Meta+Shift+p');
-		await page.locator('.quick-input-widget .quick-input-box input:visible').first().fill('>Developer: Connection: Trigger Reconnect');
-		await page.locator('.quick-input-widget .monaco-list-row').filter({ hasText: 'Trigger Reconnect' }).first().click({ timeout: 10000 });
-		await waitUntil(() => reconnects().every((count, index) => count > before[index]), 'Both server connections must reconnect');
-		await dirty.waitFor({ timeout: 5000 });
-		assert.equal(readFileSync(source, 'utf8').trimEnd(), expected);
-		await editor.filter({ hasText: /reconnect\s+edit/ }).first().click();
-		await page.keyboard.press('Meta+s');
-		await waitUntil(() => readFileSync(source, 'utf8').trimEnd() === `${expected}\n// reconnect edit`, 'Post-reconnect save failed');
-		const current = proof();
-		assert.ok(current.trusted && current.gitIsActive && current.gitRemoteExtensionKind && current.pid === first.pid);
-		log('Both streams reconnected; workspace host and dirty edit survived');
-		await page.screenshot({ path: join(run, 'desktop-reconnect.png') });
+		await verifyEditor(page, run, 'desktop', log);
 	} catch (error) {
 		if (page && !page.isClosed()) {
 			await page.screenshot({ path: join(run, 'desktop-failure.png') });

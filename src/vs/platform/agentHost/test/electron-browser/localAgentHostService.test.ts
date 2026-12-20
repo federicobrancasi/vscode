@@ -5,7 +5,7 @@
 
 import assert from 'assert';
 import sinon from 'sinon';
-import { DeferredPromise, timeout } from '../../../../base/common/async.js';
+import { timeout } from '../../../../base/common/async.js';
 import { VSBuffer } from '../../../../base/common/buffer.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { Disposable, DisposableStore } from '../../../../base/common/lifecycle.js';
@@ -47,7 +47,6 @@ import { AgentHostNativeImplementationMetaKey, AgentHostSessionUrisCapabilityMet
 import type { IAgentHostCatalogManagementService } from '../../common/agentHostCatalogManagement.js';
 import { McpServerType } from '../../../mcp/common/mcpPlatformTypes.js';
 import type { IAgentHostCustomizationManagementService } from '../../common/agentHostCustomizationManagement.js';
-import type { MissionControlEditorAccessStatus } from '../../common/missionControlEditorAccess.js';
 
 class CapturingNotificationService extends TestNotificationService {
 	readonly errors: (string | Error)[] = [];
@@ -87,7 +86,6 @@ suite('LocalAgentHostServiceClient events', () => {
 		sendOTelPolicy?: (policy: IAgentHostOTelSettings, ready: boolean) => void,
 		protocolOverrides?: Partial<AgentHostProtocolClient>,
 		workspace = new Workspace('test', [], false, null, () => false),
-		platform?: { windows: boolean; isBuilt: boolean },
 	) {
 		const onDidAction = disposables.add(new Emitter<ActionEnvelope>());
 		const onDidNotification = disposables.add(new Emitter<INotification>());
@@ -133,7 +131,7 @@ suite('LocalAgentHostServiceClient events', () => {
 		instantiationService.stub(ILogService, new NullLogService());
 		instantiationService.stub(IConfigurationService, configurationService);
 		disposables.add(configurationService.onDidChangeConfigurationEmitter);
-		instantiationService.stub(IEnvironmentService, { logsHome: URI.file('/logs'), isBuilt: platform?.isBuilt ?? true } as Partial<IEnvironmentService>);
+		instantiationService.stub(IEnvironmentService, { logsHome: URI.file('/logs') } as Partial<IEnvironmentService>);
 		instantiationService.stub(INotificationService, new TestNotificationService());
 		instantiationService.stub(IWorkspaceContextService, {
 			getWorkspace: () => workspace,
@@ -146,10 +144,7 @@ suite('LocalAgentHostServiceClient events', () => {
 			dispose: () => { },
 		});
 		instantiationService.set(IInstantiationService, instantiationService);
-		const client = platform ? class extends LocalAgentHostServiceClient {
-			protected override get isWindowsPlatform() { return platform.windows; }
-		} : LocalAgentHostServiceClient;
-		const service = disposables.add(instantiationService.createInstance(client, editorWindowAgentHostClientInfo, readiness, sendOTelPolicy));
+		const service = disposables.add(instantiationService.createInstance(LocalAgentHostServiceClient, editorWindowAgentHostClientInfo, readiness, sendOTelPolicy));
 		const received: (ActionEnvelope | INotification | IMcpNotification | OtlpExportLogsParams)[] = [];
 		const listen = () => {
 			const listeners = disposables.add(new DisposableStore());
@@ -337,68 +332,6 @@ suite('LocalAgentHostServiceClient events', () => {
 		}();
 		sinon.stub(Object.getPrototypeOf(service), '_getManagementService').returns(managementService);
 		assert.strictEqual(await service.getMissionControlEnvironmentName(), 'Host-owned name (VS Code Insiders)');
-	});
-
-	test('does not expose editor access in built or non-Windows clients', () => {
-		const management = sinon.stub(LocalAgentHostManagementConnection.prototype, 'client');
-		for (const platform of [{ windows: true, isBuilt: true }, { windows: false, isBuilt: false }]) {
-			const { service, connectCount } = createService(undefined, undefined, undefined, undefined, undefined, platform);
-			assert.deepStrictEqual([service.missionControlEditorAccess, connectCount(), management.callCount], [undefined, 0, 0]);
-		}
-	});
-
-	test('observes editor access lazily and rebinds to the current management connection without replaying stale status', async () => {
-		const { service, connectCount, setConnectionState } = createService(undefined, undefined, undefined, undefined, undefined, { windows: true, isBuilt: false });
-		const access = service.missionControlEditorAccess;
-		assert.ok(access);
-		const first = disposables.add(new Emitter<MissionControlEditorAccessStatus>());
-		const second = disposables.add(new Emitter<MissionControlEditorAccessStatus>());
-		const initial = new DeferredPromise<MissionControlEditorAccessStatus>();
-		const claim = new DeferredPromise<boolean>();
-		const calls: string[] = [];
-		const management = sinon.stub(Object.getPrototypeOf(service), '_getManagementService').returns(new class extends mock<IAgentHostManagementService>() {
-			override readonly onDidChangeMissionControlEditorAccess = first.event;
-			override getMissionControlEditorAccessStatus() { return initial.p; }
-			override claimMissionControlEditorAccess() { return claim.p; }
-		}());
-		const changes: MissionControlEditorAccessStatus[] = [];
-		const listener = disposables.add(access.onDidChange(status => changes.push(status)));
-		assert.deepStrictEqual([await access.getStatus(), connectCount(), management.callCount], [{ state: 'unavailable' }, 0, 0]);
-
-		service.startAgentHost();
-		setConnectionState(AgentHostClientState.Connected);
-		const previous = { state: 'pending', expiresAt: 100, requestId: 'previous', clientLabel: 'Previous' } as const;
-		first.fire(previous);
-		await initial.complete({ state: 'off' });
-		const claiming = access.claim(previous.requestId);
-		setConnectionState(AgentHostClientState.Reconnecting);
-		first.fire({ state: 'active', expiresAt: 100 });
-		await claim.complete(true);
-		assert.strictEqual(await claiming, false);
-		await assert.rejects(access.start(), /not connected/);
-
-		const pending = { state: 'pending', expiresAt: 200, requestId: 'request', clientLabel: 'Client' } as const;
-		management.returns(new class extends mock<IAgentHostManagementService>() {
-			override readonly onDidChangeMissionControlEditorAccess = second.event;
-			override async getMissionControlEditorAccessStatus() { return pending; }
-			override async startMissionControlEditorAccess() { calls.push('start'); }
-			override async claimMissionControlEditorAccess(id: string) { calls.push(`claim ${id}`); return true; }
-			override async respondMissionControlEditorAccess(id: string, approved: boolean) { calls.push(`respond ${id} ${approved}`); }
-			override async stopMissionControlEditorAccess() { calls.push('stop'); }
-		}());
-		setConnectionState(AgentHostClientState.Connected);
-		assert.deepStrictEqual(await access.getStatus(), pending);
-		assert.ok(await access.claim(pending.requestId));
-		await access.respond(pending.requestId, false);
-		second.fire({ state: 'off' });
-		await access.start();
-		await access.stop();
-		listener.dispose();
-		assert.deepStrictEqual({ changes, calls, listening: [first.hasListeners(), second.hasListeners()] }, {
-			changes: [previous, { state: 'unavailable' }, pending, { state: 'off' }],
-			calls: ['claim request', 'respond request false', 'start', 'stop'],
-			listening: [false, false],
-		});
 	});
 
 	for (const failure of [

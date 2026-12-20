@@ -19,7 +19,7 @@ export async function resolveGitHubEnvironmentConnection(
 	environments: IMissionControlEnvironmentService,
 	remoteHosts: IRemoteAgentHostService,
 	token: CancellationToken,
-): Promise<IAgentConnection> {
+): Promise<{ connection: IAgentConnection; account: string }> {
 	const signInRequired = () => new Error(localize('githubEnvironment.signIn', "Sign in to GitHub with the account that shared this environment and try again."));
 	const unavailable = () => new Error(localize('githubEnvironment.unavailable', "This GitHub environment is unavailable. Check that it is still shared with your GitHub account and try again."));
 	const checkEnabled = () => {
@@ -85,5 +85,5 @@ export async function resolveGitHubEnvironmentConnection(
 		|| connection?.clientConnectionKind !== AgentHostClientConnectionKind.MissionControl || connection.connectionAvailable?.get() === false) {
 		throw new Error(localize('githubEnvironment.disconnected', "The GitHub environment connection is no longer available. Reconnect to the environment and try again."));
 	}
-	return connection;
+	return { connection, account };
 }

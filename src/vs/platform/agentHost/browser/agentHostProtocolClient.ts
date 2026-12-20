@@ -4042,6 +4042,7 @@ export class AgentHostProtocolClient extends Disposable implements IAgentConnect
 				if (msg.method === 'auth/required' && this._isWebPubSubRelay()
 					&& isAhpRootChannel(msg.params.channel) && msg.params.reason === AuthRequiredReason.Expired
 					&& msg.params.resource.resource === this._initialAuthenticationResource && !this._expiredRelayAuthentication) {
+					this._gitHubEnvironmentRelayTest?.reply.error(new CancellationError());
 					this._environmentServer.clear();
 					const pendingTurns = this._subscriptionManager.getPendingActions().filter(p => p.action.type === ActionType.ChatTurnStarted).map(p => p.clientSeq);
 					this._expiredRelayAuthentication = { transport: this._transport, resource: msg.params.resource.resource, pendingTurns: new Set(pendingTurns), unsentTurns: new Set() };
@@ -4513,10 +4514,14 @@ export class AgentHostProtocolClient extends Disposable implements IAgentConnect
 		this._transport.send(message);
 	}
 
+	private _isWritableMissionControlConnection(): boolean {
+		return this._state.kind === AgentHostClientState.Connected && this.clientConnectionKind === AgentHostClientConnectionKind.MissionControl
+			&& !this._expiredRelayAuthentication && !isPassiveRelayConnection(this._authenticationHandshake);
+	}
+
 	async acquireGitHubEnvironmentServer(lifetime: CancellationToken) {
 		CancellationToken.throwIfCanceled(lifetime);
-		if (this._transport !== this._trustedEditorTransport || this.clientConnectionKind !== AgentHostClientConnectionKind.MissionControl || this._state.kind !== AgentHostClientState.Connected
-			|| isPassiveRelayConnection(this._authenticationHandshake) || !supportsGitHubEnvironmentServer(this._authenticationHandshake?._meta)) {
+		if (this._transport !== this._trustedEditorTransport || !this._isWritableMissionControlConnection() || !supportsGitHubEnvironmentServer(this._authenticationHandshake?._meta)) {
 			return undefined;
 		}
 		const transport = this._transport;
@@ -4535,15 +4540,10 @@ export class AgentHostProtocolClient extends Disposable implements IAgentConnect
 		}
 	}
 
-	/**
-	 * Sends one manual relay test ping over this connected, writable Mission Control relay, and resolves only when the
-	 * host answers with the matching pong on the same transport. Rejects when the connection is not such a relay, when
-	 * another test is pending, after 10 seconds without that answer, or when `token`, the transport or this client ends
-	 * first. The ping is never queued for, or replayed after, a reconnect.
-	 */
+	/** A diagnostic reply is valid only on the same connection, never after reconnect or authentication expiry. */
 	async testGitHubEnvironmentRelay(token: CancellationToken): Promise<void> {
 		CancellationToken.throwIfCanceled(token);
-		if (this.clientConnectionKind !== AgentHostClientConnectionKind.MissionControl || this._state.kind !== AgentHostClientState.Connected || isPassiveRelayConnection(this._authenticationHandshake)) {
+		if (!this._isWritableMissionControlConnection()) {
 			throw new Error('The GitHub Environment relay test needs a connected, writable Mission Control relay');
 		}
 		if (this._gitHubEnvironmentRelayTest) {
@@ -4559,9 +4559,7 @@ export class AgentHostProtocolClient extends Disposable implements IAgentConnect
 			await this._raceClose(test.reply.p, test.transport);
 		} finally {
 			store.dispose();
-			if (this._gitHubEnvironmentRelayTest === test) {
-				this._gitHubEnvironmentRelayTest = undefined;
-			}
+			this._gitHubEnvironmentRelayTest = undefined;
 		}
 	}
 

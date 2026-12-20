@@ -122,15 +122,17 @@ test('a custom AHP notification makes one round trip over the authenticated rela
 	});
 });
 
-async function serverTrial(store: DisposableStore, enabled = true, initiallyOff = false) {
+/** `opening` runs before each fake server socket is returned, so a test can hold a dial open. */
+async function serverTrial(store: DisposableStore, enabled = true, initiallyOff = false, opening?: (token: CancellationToken) => Promise<void>) {
 	const relay = await createTestRelay(store);
 	const writes: VSBuffer[] = [];
 	const closed: DeferredPromise<void>[] = [];
 	const { owner, access, registration } = testOwner(store, relay, testEndpoint({
 		connectionToken: randomUUID(),
-		async openStream() {
+		async openStream(token) {
 			const done = new DeferredPromise<void>();
 			closed.push(done);
+			await opening?.(token);
 			let first = true;
 			return {
 				async read() {
@@ -165,21 +167,21 @@ test('a connected chat client can use later editor approval without reconnecting
 	const { client, owner, closed } = await serverTrial(store, true, true);
 	await client.ping();
 	await assert.rejects(client.acquireGitHubEnvironmentServer(CancellationToken.None));
-	await owner.startMissionControlEditorAccess();
-	const pending = Event.toPromise(Event.filter(owner.onDidChangeMissionControlEditorAccess, status => status.state === 'pending'), store);
+	await owner.start();
+	const pending = Event.toPromise(Event.filter(owner.onDidChange, status => status.state === 'pending'), store);
 	const rejected = assert.rejects(client.acquireGitHubEnvironmentServer(CancellationToken.None));
 	const request = await pending;
 	assert.ok(request.state === 'pending');
-	assert.equal(await owner.claimMissionControlEditorAccess(request.requestId), true);
-	assert.equal(await owner.claimMissionControlEditorAccess(request.requestId), false);
-	await owner.respondMissionControlEditorAccess(request.requestId, false);
+	assert.equal(await owner.claim(request.requestId), true);
+	assert.equal(await owner.claim(request.requestId), false);
+	await owner.respond(request.requestId, false);
 	await rejected;
-	assert.deepEqual([(await owner.getMissionControlEditorAccessStatus()).state, closed.length], ['off', 0]);
+	assert.deepEqual([(await owner.getStatus()).state, closed.length], ['off', 0]);
 	await armTestOwner(store, owner);
 	const capability = await client.acquireGitHubEnvironmentServer(CancellationToken.None);
 	assert.ok(capability?.get(), 'A warm client missed the new grant');
-	assert.equal((await owner.getMissionControlEditorAccessStatus()).state, 'active');
-	await owner.stopMissionControlEditorAccess();
+	assert.equal((await owner.getStatus()).state, 'active');
+	await owner.stop();
 	await client.ping();
 	await assert.rejects(client.acquireGitHubEnvironmentServer(CancellationToken.None));
 	assert.equal(capability?.get(), undefined);
@@ -226,7 +228,7 @@ test('owner withdrawal aborts both dials without interrupting the chat lane', as
 	await streams[0].write(bytes);
 	await streams[0].drain();
 	assert.ok(Buffer.from(VSBuffer.concat(writes).buffer).equals(Buffer.from(bytes.buffer)));
-	await owner.stopMissionControlEditorAccess();
+	await owner.stop();
 	await Promise.all([...pending, ...closed.map(c => c.p)]);
 	assert.equal(capability?.get(), undefined);
 	await assert.rejects(server.openStream(CancellationToken.None));
@@ -256,4 +258,32 @@ test('cancelling a resolution releases its stream; breaking the outer socket int
 	await Promise.all([...reads, ...closed.map(c => c.p)]);
 	assert.equal(second?.get(), undefined);
 	assert.equal(closed.length, 3);
+});
+
+test('cancelling a dial while the server is still opening cancels the host dial and releases the late socket', async t => {
+	const store = new DisposableStore();
+	t.after(() => store.dispose());
+	const dialing = new DeferredPromise<CancellationToken>();
+	const late = new DeferredPromise<void>();
+	const { client, closed } = await serverTrial(store, true, false, async token => {
+		if (!dialing.isSettled) {
+			dialing.complete(token);
+			await late.p;
+		}
+	});
+	const server = (await client.acquireGitHubEnvironmentServer(CancellationToken.None))?.get();
+	assert.ok(server);
+	const cancellation = store.add(new CancellationTokenSource());
+	const dial = server.openStream(cancellation.token);
+	const hostDial = await dialing.p;
+	cancellation.cancel();
+	await assert.rejects(dial);
+	if (!hostDial.isCancellationRequested) {
+		await new Promise<void>(resolve => store.add(hostDial.onCancellationRequested(() => resolve())));
+	}
+	late.complete();
+	await closed[0].p;
+	const next = await server.openStream(CancellationToken.None);
+	assert.deepEqual([(await next.read())?.toString(), closed.length], ['server hello', 2]);
+	await client.ping();
 });

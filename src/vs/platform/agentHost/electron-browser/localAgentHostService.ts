@@ -12,7 +12,6 @@ import { equals } from '../../../base/common/objects.js';
 import { autorun, constObservable, derived, IObservable, ISettableObservable, observableValue, observableFromEvent } from '../../../base/common/observable.js';
 import { toErrorMessage } from '../../../base/common/errorMessage.js';
 import { mark } from '../../../base/common/performance.js';
-import { isWindows } from '../../../base/common/platform.js';
 import { StopWatch } from '../../../base/common/stopwatch.js';
 import { Schemas } from '../../../base/common/network.js';
 import { URI } from '../../../base/common/uri.js';
@@ -48,7 +47,6 @@ import { AgentHostStartupTelemetry } from '../common/agentHostStartupTelemetry.j
 import { reviveConnectionDiagnosticError } from '../common/connectionDiagnostics.js';
 import type { IAgentHostMcpAuthenticationRequest } from '../common/agentHostExtensionProtocol.js';
 import type { IAgentHostDevTunnelStatus } from '../common/meta/agentHostDevTunnelMeta.js';
-import type { IMissionControlEditorAccess, MissionControlEditorAccessStatus } from '../common/missionControlEditorAccess.js';
 import type { IAgentHostSavedChat, IAgentHostSavedChatContinuation, IAgentHostSavedChatContinuationResult } from '../common/agentHostSavedChat.js';
 import type { AgentCanvasOpenAnswer, AgentCanvasOpenResult, AgentProvider, AgentSandboxCertificateOperation, IAgentCustomizationInstallationApplyRequest, IAgentCustomizationInstallationPreparation, IAgentSandboxRequirementsReport, IAgentSandboxRequirementsVerification } from '../common/agent.js';
 import { AgentHostClientConnectionKind } from '../common/agentHostTelemetry.js';
@@ -217,8 +215,6 @@ export class LocalAgentHostServiceClient extends Disposable implements IAgentHos
 	readonly clientId = generateUuid();
 	readonly clientConnectionKind = AgentHostClientConnectionKind.Local;
 	readonly supportsConversationImport = true;
-	readonly missionControlEditorAccess?: IMissionControlEditorAccess;
-	protected get isWindowsPlatform(): boolean { return isWindows; }
 	get resourceUris() { return this._protocolClient?.resourceUris ?? identityAgentHostResourceUriMapper; }
 
 	private readonly _clientStore = this._register(new MutableDisposable<DisposableStore>());
@@ -313,9 +309,6 @@ export class LocalAgentHostServiceClient extends Disposable implements IAgentHos
 		@IWorkspaceContextService private readonly _workspaceContextService: IWorkspaceContextService,
 	) {
 		super();
-		if (this.isWindowsPlatform && environmentService.isBuilt === false) {
-			this.missionControlEditorAccess = this._createMissionControlEditorAccess();
-		}
 		this._ahpLogger = this._configurationService.getValue<boolean>(AgentHostAhpJsonlLoggingSettingId)
 			? this._register(this._instantiationService.createInstance(AhpJsonlLogger, {
 				logsHome: environmentService.logsHome,
@@ -1130,50 +1123,6 @@ export class LocalAgentHostServiceClient extends Disposable implements IAgentHos
 		return ProxyChannel.toService<IAgentHostManagementService>(
 			getDelayedChannel(this._managementConnection.client().then(client => client.getChannel(AgentHostIpcChannels.Management)))
 		);
-	}
-
-	private _createMissionControlEditorAccess(): IMissionControlEditorAccess {
-		const unavailable: MissionControlEditorAccessStatus = { state: 'unavailable' };
-		const watch = derived(this, reader => {
-			if (this._connection.read(reader) === undefined) {
-				return undefined;
-			}
-			const management = this._getManagementService();
-			const status = observableValue<MissionControlEditorAccessStatus | undefined>(this, undefined);
-			const store = reader.store;
-			store.add(management.onDidChangeMissionControlEditorAccess(value => status.set(value, undefined)));
-			// Never let a late initial snapshot overwrite a live change or a new connection.
-			management.getMissionControlEditorAccessStatus().then(value => {
-				if (!store.isDisposed && !status.read(undefined)) {
-					status.set(value, undefined);
-				}
-			}, () => { /* Remain unavailable until a live update. */ });
-			return status;
-		});
-		const current = () => {
-			if (this._connection.get() === undefined) {
-				throw new Error('Local agent host is not connected.');
-			}
-			return this._getManagementService();
-		};
-		return {
-			onDidChange: Event.fromObservable(derived(this, reader => watch.read(reader)?.read(reader) ?? unavailable), this._store),
-			getStatus: async () => {
-				const generation = this._connection.get();
-				if (generation === undefined) {
-					return unavailable;
-				}
-				const status = await current().getMissionControlEditorAccessStatus();
-				return generation === this._connection.get() ? status : unavailable;
-			},
-			start: async () => current().startMissionControlEditorAccess(),
-			claim: async requestId => {
-				const generation = this._connection.get();
-				return generation !== undefined && await current().claimMissionControlEditorAccess(requestId) && generation === this._connection.get();
-			},
-			respond: async (requestId, approved) => current().respondMissionControlEditorAccess(requestId, approved),
-			stop: async () => current().stopMissionControlEditorAccess(),
-		};
 	}
 
 	async configureMissionControl(options: IMissionControlOptions | undefined, withdrawingAccountId?: string): Promise<void> {

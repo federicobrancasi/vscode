@@ -11,6 +11,9 @@ import { Disposable } from '../../../base/common/lifecycle.js';
 import { localize } from '../../../nls.js';
 import { MainThreadGitHubEnvironmentResolverShape } from './extHost.protocol.js';
 
+const writeChunkBytes = 512 * 1024;
+const maxQueuedBytes = 4 * 1024 * 1024;
+
 export async function resolveGitHubEnvironment(proxy: MainThreadGitHubEnvironmentResolverShape, authority: string, token: CancellationToken): Promise<vscode.ManagedResolvedAuthority> {
 	const { resolution, connectionToken } = await proxy.$resolve(authority, token);
 	return {
@@ -35,6 +38,7 @@ class GitHubEnvironmentStream extends Disposable implements vscode.ManagedMessag
 	private _ending = false;
 	private _pendingBytes = 0;
 	private _pendingWrites = 0;
+	private _largeWritePending = false;
 
 	constructor(
 		private readonly _proxy: MainThreadGitHubEnvironmentResolverShape,
@@ -51,6 +55,8 @@ class GitHubEnvironmentStream extends Disposable implements vscode.ManagedMessag
 					return;
 				}
 				if (!data) {
+					// Managed sockets detach on the first terminal event. PersistentProtocol needs a close to reconnect.
+					this._close.fire(undefined);
 					this._end.fire();
 					this.dispose();
 					return;
@@ -71,19 +77,28 @@ class GitHubEnvironmentStream extends Disposable implements vscode.ManagedMessag
 		if (data.byteLength === 0) {
 			return;
 		}
-		// send() is synchronous. Bound the bytes waiting for the asynchronous IPC writer.
-		if (this._pendingWrites >= 1024 || this._pendingBytes + data.byteLength > 4 * 1024 * 1024) {
+		// The protocol can coalesce an entire file into one write. Allow one such write alongside the bounded queue.
+		const large = data.byteLength > maxQueuedBytes;
+		if (this._pendingWrites >= 1024 || (large ? this._largeWritePending : this._pendingBytes + data.byteLength > maxQueuedBytes)) {
 			this._fail(new Error(localize('ghenv.streamFull', "The GitHub Environment connection could not keep up with outgoing data.")));
 			return;
 		}
 		const buffer = VSBuffer.wrap(data).clone();
-		this._pendingBytes += buffer.byteLength;
+		if (large) {
+			this._largeWritePending = true;
+		} else {
+			this._pendingBytes += buffer.byteLength;
+		}
 		this._pendingWrites++;
 		this._writes = this._writes.then(async () => {
-			if (!this._store.isDisposed) {
-				await this._proxy.$write(this._id, buffer);
+			for (let offset = 0; offset < buffer.byteLength && !this._store.isDisposed; offset += writeChunkBytes) {
+				await this._proxy.$write(this._id, buffer.slice(offset, offset + writeChunkBytes));
 			}
-			this._pendingBytes -= buffer.byteLength;
+			if (large) {
+				this._largeWritePending = false;
+			} else {
+				this._pendingBytes -= buffer.byteLength;
+			}
 			this._pendingWrites--;
 		});
 		this._writes.catch(error => this._fail(error));

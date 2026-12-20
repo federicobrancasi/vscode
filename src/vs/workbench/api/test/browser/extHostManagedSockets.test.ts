@@ -151,6 +151,20 @@ suite('ExtHostManagedSockets', () => {
 		});
 	});
 
+	test('disposing in the microtask after a dial completes cannot strand a socket', async () => {
+		const connection = new DeferredPromise<vscode.ManagedMessagePassing>();
+		const socket = store.add(new TestMessagePassing());
+		sockets.setFactory(1, () => connection.p);
+		const opening = sockets.$openRemoteSocket(1);
+		await connection.complete(socket);
+		sockets.dispose();
+		sockets.$remoteSocketWrite(await opening, VSBuffer.fromString('late'));
+		socket.receive('late');
+		assert.deepStrictEqual({ ended: socket.ended, sent: socket.sent, calls: mainThread.calls }, {
+			ended: true, sent: [], calls: ['register 1', 'close 1', 'unregister 1'],
+		});
+	});
+
 	test('dispose ends sockets, unregisters the factory and rejects pending and later opens', async () => {
 		const openSocket = store.add(new TestMessagePassing());
 		const lateSocket = store.add(new TestMessagePassing());

@@ -19,8 +19,11 @@ const root = resolve(here, '../../..');
 const { build }: typeof import('../../../build/node_modules/esbuild/lib/main.js') = createRequire(join(root, 'build/package.json'))('esbuild');
 const extension = realpathSync(process.argv[2]);
 const webRoot = process.argv.find(arg => arg.startsWith('--web='))?.slice('--web='.length);
-const service = process.argv.includes('--service');
-assert.ok(!service || !process.argv.includes('--relay'), 'Choose --service or --relay, not both');
+// The simulated service is the only transport. `--service` is accepted for existing invocations.
+for (const option of process.argv.slice(3)) {
+	assert.notEqual(option, '--relay', 'The --relay fixture was removed. Run the service fixture, the default.');
+	assert.ok(option === '--service' || option === '--inspect-window' || option.startsWith('--web='), `Unknown option: ${option}`);
+}
 const runtime = execFileSync(process.execPath, ['build/lib/node.ts'], { cwd: root, encoding: 'utf8' }).trim();
 const electron = join(root, '.build/electron/Code - OSS.app/Contents/MacOS/Code - OSS');
 for (const file of [runtime, electron, join(root, 'out/server-main.js'), join(extension, 'dist/node/extension.js')]) {
@@ -32,7 +35,6 @@ const project = join(run, 'project');
 const nonce = randomUUID();
 const env = {
 	PATH: process.env.PATH, TMPDIR: run, HOME: join(run, 'home'), LANG: process.env.LANG,
-	GHENV_FIXTURE_TRANSPORT: service ? 'service' : process.argv.includes('--relay') ? 'relay' : 'direct',
 	USER: process.env.USER, SHELL: process.env.SHELL, NODE_ENV: 'development', VSCODE_DEV: '1', GHENV_TEST_ROOT: run
 };
 
@@ -45,7 +47,6 @@ async function fixtureModule(file: string, imports: Map<string, string>) {
 		tsconfig: join(here, 'tsconfig.json'),
 		outfile: output,
 		bundle: true,
-		define: { GHENV_SERVICE: String(service) },
 		format: 'esm',
 		platform: 'neutral',
 		plugins: [{
@@ -76,9 +77,7 @@ async function fixtureModule(file: string, imports: Map<string, string>) {
 }
 
 const children: ReturnType<typeof spawn>[] = [];
-const observedStreams = new Map<number, Set<string>>();
-let negotiated = false;
-let serviceTraffic = false;
+const connections = new Map<string, Map<number, Set<string>>>();
 function launch(executable: string, args: string[], environment: NodeJS.ProcessEnv) {
 	const child = spawn(executable, args, { cwd: root, env: environment, stdio: ['ignore', 'pipe', 'pipe'] });
 	children.push(child);
@@ -90,15 +89,11 @@ function launch(executable: string, args: string[], environment: NodeJS.ProcessE
 			if (line.startsWith('GHENV_FIXTURE') || line.startsWith('GHENV_WEB') || line.includes('Extension host agent listening on')) {
 				console.log(line);
 			}
-			if (line === 'GHENV_FIXTURE AHP negotiated') {
-				negotiated = true;
-			}
 			if (line.startsWith('GHENV_FIXTURE {')) {
-				const { id, direction, toHost, toClient } = JSON.parse(line.slice('GHENV_FIXTURE '.length));
-				serviceTraffic ||= toHost > 0 && toClient > 0;
-				const seen = observedStreams.get(id) ?? new Set<string>();
-				seen.add(direction);
-				observedStreams.set(id, seen);
+				const { lane, stream, event } = JSON.parse(line.slice('GHENV_FIXTURE '.length));
+				const streams = connections.get(lane) ?? new Map<number, Set<string>>();
+				streams.set(stream, (streams.get(stream) ?? new Set<string>()).add(event));
+				connections.set(lane, streams);
 			}
 			if (line.includes('Launched Extension Host Process.')) {
 				console.log('Server launched workspace extension host');
@@ -169,17 +164,16 @@ try {
 	writeFileSync(join(project, 'sentinel.txt'), `${nonce}\n`);
 	writeFileSync(join(project, 'index.js'), 'const answer = 42;\nconsole.log(answer);\n');
 	writeFileSync(join(project, 'closed.txt'), 'ghenv-closed-file-match\n');
-	if (webRoot || service) {
-		copyFileSync(join(root, 'extensions/git/resources/icons/git.png'), join(project, 'asset.png'));
-		mkdirSync(join(project, '.vscode'));
-		writeFileSync(join(project, '.vscode/launch.json'), JSON.stringify({
-			version: '0.2.0',
-			configurations: [{
-				name: 'Debug fixture', type: 'node', request: 'launch', runtimeExecutable: runtime,
-				program: '${workspaceFolder}/index.js', console: 'internalConsole'
-			}]
-		}));
-	}
+	copyFileSync(join(root, 'extensions/git/resources/icons/git.png'), join(project, 'asset.png'));
+	mkdirSync(join(project, '.vscode'));
+	writeFileSync(join(project, '.vscode/settings.json'), JSON.stringify({ 'files.autoSave': 'off' }));
+	writeFileSync(join(project, '.vscode/launch.json'), JSON.stringify({
+		version: '0.2.0',
+		configurations: [{
+			name: 'Debug fixture', type: 'node', request: 'launch', runtimeExecutable: runtime,
+			program: '${workspaceFolder}/index.js', console: 'internalConsole'
+		}]
+	}));
 	writeFileSync(join(project, '.gitignore'), 'sentinel.txt\n');
 	execFileSync('git', ['init', '--quiet'], { cwd: project, env });
 	execFileSync('git', ['add', '--', 'index.js'], { cwd: project, env });
@@ -212,12 +206,12 @@ try {
 		'--skip-release-notes', '--skip-welcome', '--remote-debugging-port=0',
 		`--folder-uri=vscode-remote://${authority}${project}`
 	], { ...env, VSCODE_CLI: '1', ELECTRON_ENABLE_LOGGING: '1' });
-	console.log(JSON.stringify({ run, client: client.pid, server: server.pid, transport: env.GHENV_FIXTURE_TRANSPORT }));
+	console.log(JSON.stringify({ run, client: client.pid, server: server.pid }));
 	const result = join(run, 'proof.json');
 	await waitFor(result);
 	if (webRoot) {
 		await waitFor(join(run, 'web-ready'));
-	} else if (service) {
+	} else {
 		const debug = join(run, 'client/DevToolsActivePort');
 		await waitFor(debug);
 		const port = Number(readFileSync(debug, 'utf8').split('\n')[0]);
@@ -240,9 +234,16 @@ try {
 	assert.equal(proof.remoteName, 'ghenv');
 	assert.equal(proof.success, true);
 	assert.equal(proof.workspaceScheme, 'file');
-	assert.equal(negotiated, env.GHENV_FIXTURE_TRANSPORT === 'relay');
-	assert.equal(serviceTraffic, service, 'Missing or unexpected service-level traffic');
-	assert.ok([...observedStreams.values()].filter(events => events.has('read') && events.has('write')).length >= 2);
+	// The web run opens the original tab, an independent tab and a reload, each over its own service connection.
+	assert.ok(connections.size >= (webRoot ? 3 : 1), 'Every editor connection must use the simulated service');
+	const sockets = [...connections.values()].map(streams => [...streams.values()]);
+	for (const lane of sockets) {
+		assert.ok(lane.filter(events => events.has('read') && events.has('write')).length >= 2, 'Both server sockets must carry data in both directions');
+	}
+	const current = sockets.at(-1);
+	assert.ok(current && current.length >= 4, 'Expected two fresh sockets on the reconnected editor');
+	assert.ok(current.slice(-2).every(events => !events.has('close') && events.has('read') && events.has('write')));
+	assert.strictEqual(sockets.flat().filter(events => !events.has('close')).length, 2, 'All earlier sockets must close');
 	const logText = (pattern: string) => globSync(pattern, { cwd: run }).map(file => readFileSync(join(run, file), 'utf8')).join('\n');
 	const serverLog = logText('server/data/logs/*/remoteagent.log');
 	const clientLog = webRoot ? logText('browser.log') : logText('client/logs/*/window*/exthost/exthost.log');

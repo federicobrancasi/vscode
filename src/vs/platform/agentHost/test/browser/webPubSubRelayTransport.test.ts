@@ -15,9 +15,9 @@ import { runWithFakedTimers } from '../../../../base/test/common/virtualScheduli
 import { IWebPubSubRelayTransportOptions, IWebSocketLike, WebPubSubRelayTransport } from '../../browser/webPubSubRelayTransport.js';
 import { AhpJsonlLogger, type AhpLogDirection } from '../../common/ahpJsonlLogger.js';
 import { type ConnectionHandshakeMethod, type ConnectionHandshakeState } from '../../common/connectionDiagnostics.js';
-import { gitHubEnvironmentServerMethod } from '../../common/gitHubEnvironmentServerProtocol.js';
+import { gitHubEnvironmentRelayTestMethod, gitHubEnvironmentServerMethod } from '../../common/gitHubEnvironmentServerProtocol.js';
 import { JsonRpcNotification, JsonRpcRequest, ProtocolMessage } from '../../common/state/sessionProtocol.js';
-import { ChunkEnvelope, DEFAULT_MAX_CHUNK_BYTES, DEFAULT_MAX_SEGMENTS_PER_GROUP, chunk } from '../../common/webPubSub/chunking.js';
+import { ChunkEnvelope, DEFAULT_MAX_CHUNK_BYTES, DEFAULT_MAX_SEGMENTS_PER_GROUP, Reassembler, chunk } from '../../common/webPubSub/chunking.js';
 import { FileService } from '../../../files/common/fileService.js';
 import { InMemoryFileSystemProvider } from '../../../files/common/inMemoryFilesystemProvider.js';
 import { createInMemoryFileService } from '../../../files/test/common/inMemoryFileService.js';
@@ -1023,24 +1023,14 @@ suite('WebPubSubRelayTransport', () => {
 	});
 
 	test('excludes GitHub environment server frames from the WPS transcript across single, chunked and batch boundaries without altering wire delivery', async () => {
-		const tokenCanary = 'GHENV-WPS-TOKEN-CANARY-4a1e';
-		const c2sBinaryCanary = 'QzJTLUJJTkFSWS1DQU5BUlk=';
-		const s2cBinaryCanary = 'UzJDLUJJTkFSWS1DQU5BUlk=';
-		const malformedCanary = 'GHENV-WPS-MALFORMED-CANARY-8b2c';
-		const binding = '33333333-3333-4333-8333-333333333333';
-
-		const fileService = createInMemoryFileService(store, Schemas.file);
-		let serverFrameLogCalls = 0;
+		const logged: { message: object; dir: AhpLogDirection }[] = [];
 		const logger = store.add(new class extends AhpJsonlLogger {
-			override log(message: object, dir: AhpLogDirection, byteLength?: number): void {
-				if ((message as { method?: unknown }).method === gitHubEnvironmentServerMethod) {
-					serverFrameLogCalls++;
-				}
-				super.log(message, dir, byteLength);
+			override log(message: object, dir: AhpLogDirection): void {
+				logged.push({ message, dir });
 			}
 		}(
-			{ logsHome: URI.file('/logs'), logId: 'relay-ghenv', connectionId: 'client', transport: 'webpubsub' },
-			fileService, new NullLogService(),
+			{ logsHome: URI.file('/logs'), logId: 'relay', connectionId: 'client', transport: 'webpubsub' },
+			createInMemoryFileService(store, Schemas.file), new NullLogService(),
 		));
 		const socket = new FakeWebSocket();
 		const transport = createTransport(socket, { ahpLogger: logger });
@@ -1048,83 +1038,27 @@ suite('WebPubSubRelayTransport', () => {
 		store.add(transport.onMessage(message => received.push(message)));
 		await connectHandshake(transport, socket);
 
-		const initRequest: JsonRpcRequest = { jsonrpc: '2.0', id: 1, method: 'initialize', params: { clientId: 'c1' } };
-		const initResponse = { jsonrpc: '2.0', id: 1, result: { ok: true } };
-		const boundFrame: JsonRpcNotification = { jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: { binding, kind: 'bound', connectionToken: tokenCanary, expiresAt: 9_999_999 } };
-		const afterBound: JsonRpcNotification = { jsonrpc: '2.0', method: 'root/progress', params: { step: 'after-bound' } };
+		const frame = (params: unknown): JsonRpcNotification => ({ jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params });
+		const ping: JsonRpcRequest = { jsonrpc: '2.0', id: 1, method: 'ping', params: {} };
+		const pong = { jsonrpc: '2.0', id: 1, result: null };
+		const diagnostic = { jsonrpc: '2.0' as const, method: gitHubEnvironmentRelayTestMethod, params: { kind: 'ping', nonce: 'fixture' } };
+		const large = frame({ kind: 'data', data: 'A'.repeat(DEFAULT_MAX_CHUNK_BYTES) });
+		const outgoing = [frame({ kind: 'bind' }), diagnostic, frame('malformed'), large, ping];
+		for (const message of outgoing) {
+			transport.send(message);
+		}
+		const batch = [frame({ kind: 'bound', connectionToken: 'private' }), pong, frame(['malformed']), diagnostic];
+		socket.emit({ type: 'message', from: 'group', group: TO_CLIENT, dataType: 'json', sequenceId: 1, data: { kind: 'batch', generation: 5, items: batch } });
+		const incoming = frame({ kind: 'data', data: 'B'.repeat(2048) });
+		chunk(incoming, { maxChunkBytes: 512 }).forEach((part, i) => socket.emitGroupMessage(i + 2, { ...part, generation: 5 }));
 
-		transport.send(initRequest);
-		socket.emit({
-			type: 'message', from: 'group', group: TO_CLIENT, dataType: 'json', sequenceId: 1,
-			data: { kind: 'batch', generation: 5, items: [initResponse, boundFrame, afterBound] },
-		});
-
-		const bindFrame: JsonRpcNotification = { jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: { binding, kind: 'bind' } };
-		const outboundDataFrame: JsonRpcNotification = { jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: { binding, kind: 'data', stream: 1, offset: 0, data: c2sBinaryCanary } };
-		const outboundMalformedFrame: JsonRpcNotification & { readonly extra: string } = { jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: malformedCanary, extra: malformedCanary };
-		const outboundChunkedDataFrame: JsonRpcNotification = { jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: { binding, kind: 'data', stream: 1, offset: 16, data: `${c2sBinaryCanary}${'A'.repeat(DEFAULT_MAX_CHUNK_BYTES)}` } };
-		const pingRequest: JsonRpcRequest = { jsonrpc: '2.0', id: 2, method: 'ping', params: { marker: 'keep-c2s' } };
-
-		transport.send(bindFrame);
-		transport.send(outboundDataFrame);
-		transport.send(outboundMalformedFrame);
-		transport.send(outboundChunkedDataFrame);
-		transport.send(pingRequest);
-
-		const inboundDataFrame: JsonRpcNotification = { jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: { binding, kind: 'data', stream: 1, offset: 0, data: s2cBinaryCanary } };
-		const pongResponse = { jsonrpc: '2.0', id: 2, result: { marker: 'keep-s2c' } };
-		const inboundMalformedFrame = { jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: malformedCanary, extra: malformedCanary };
-		const betweenNotification: JsonRpcNotification = { jsonrpc: '2.0', method: 'root/progress', params: { step: 'between' } };
-		const inboundMalformedArrayFrame = { jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: [malformedCanary] };
-		const inboundChunkedDataFrame: JsonRpcNotification = { jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: { binding, kind: 'data', stream: 1, offset: 16, data: `${s2cBinaryCanary}${'B'.repeat(2048)}` } };
-		const finalResponse = { jsonrpc: '2.0', id: 3, result: { marker: 'after-chunked' } };
-
-		socket.emit({
-			type: 'message', from: 'group', group: TO_CLIENT, dataType: 'json', sequenceId: 2,
-			data: { kind: 'batch', generation: 5, items: [inboundDataFrame, pongResponse, inboundMalformedFrame, betweenNotification, boundFrame] },
-		});
-		socket.emit({
-			type: 'message', from: 'group', group: TO_CLIENT, dataType: 'json', sequenceId: 3,
-			data: { kind: 'batch', generation: 5, items: [inboundDataFrame, inboundMalformedArrayFrame] },
-		});
-		const inboundChunks = chunk(inboundChunkedDataFrame, { maxChunkBytes: 512, newGroupId: () => 'ghenv-s2c-chunked' });
-		inboundChunks.forEach((segment, index) => socket.emitGroupMessage(4 + index, { ...segment, generation: 5 }));
-		socket.emitGroupMessage(4 + inboundChunks.length, { kind: 'message', generation: 5, data: finalResponse });
-
-		await logger.flush();
-
-		const transcript = (await fileService.readFile(logger.resource)).value.toString();
-		const loggedEntries = transcript.trim().split('\n').map(line => JSON.parse(line));
+		const reassembler = new Reassembler();
 		const publishes = socket.sentApplicationPublishes();
+		assert.ok(publishes.length > outgoing.length);
 		assert.deepStrictEqual({
-			serverFrameLogCalls,
-			leaks: [tokenCanary, c2sBinaryCanary, s2cBinaryCanary, malformedCanary, gitHubEnvironmentServerMethod].map(canary => transcript.includes(canary)),
-			logged: loggedEntries.map(entry => ({ dir: entry._ahpLog.dir, id: entry.id, method: entry.method })),
-			delivered: received,
-			outboundUnchunked: publishes.slice(0, 4).map(publish => publish['data']),
-			outboundChunkedCount: publishes.filter(publish => (publish['data'] as { kind: string }).kind === 'chunk').length > 1,
-			outboundLast: publishes.at(-1)?.['data'],
+			logged, received, sent: publishes.map(publish => reassembler.ingest(publish['data'] as ChunkEnvelope)).filter(Boolean),
 		}, {
-			serverFrameLogCalls: 0,
-			leaks: [false, false, false, false, false],
-			logged: [
-				{ dir: 'c2s', id: 1, method: 'initialize' },
-				{ dir: 's2c', id: 1, method: undefined },
-				{ dir: 's2c', id: undefined, method: 'root/progress' },
-				{ dir: 'c2s', id: 2, method: 'ping' },
-				{ dir: 's2c', id: 2, method: undefined },
-				{ dir: 's2c', id: undefined, method: 'root/progress' },
-				{ dir: 's2c', id: 3, method: undefined },
-			],
-			delivered: [
-				initResponse, boundFrame, afterBound,
-				inboundDataFrame, pongResponse, inboundMalformedFrame, betweenNotification, boundFrame,
-				inboundDataFrame, inboundMalformedArrayFrame,
-				inboundChunkedDataFrame, finalResponse,
-			],
-			outboundUnchunked: [initRequest, bindFrame, outboundDataFrame, outboundMalformedFrame].map(data => ({ kind: 'message', data })),
-			outboundChunkedCount: true,
-			outboundLast: { kind: 'message', data: pingRequest },
+			logged: [{ message: ping, dir: 'c2s' }, { message: pong, dir: 's2c' }], received: [...batch, incoming], sent: outgoing,
 		});
 	});
 

@@ -59,11 +59,11 @@ The `gitHubEnvironmentResolver` proposal lets Remote - Tunnels under development
 
 Chat access alone does not grant server access. The experimental listener advertises protocol support independently of the current owner's decision, so an eligible client connected for chat can request editor access later without reconnecting. Only the [isolated service fixture](../../../../../../test/integration/ghenv/owner.mts) supplies a trusted transport and a test owner. A handshake advertisement alone cannot make an ordinary client send editor traffic. The resolver neither installs a server nor opens a Dev Tunnel or a general TCP connection.
 
-The local management channel, not AHP, controls temporary access. Starting arms a single request; it does not grant all devices on the same account access. An eligible request needs a separate local confirmation before the host starts the pre-provisioned server. A second physical lane cannot inherit consent by claiming the same name or client ID. Access expires 15 minutes after arming and is not persisted. Stop, owner or registration change, authorization loss, process exit and shutdown withdraw the binding. Stop does not disable GitHub Environment sharing.
+Only the isolated fixture supplies the local owner IPC channel. There is no product command or live listener that can grant editor access. The test owner arms one request, then approves one verified connection before server startup. Another connection cannot inherit consent by claiming the same account, name or client ID. Approval expires 15 minutes after arming. Stop, registration change, authorization loss, process exit and shutdown withdraw the binding without disabling ordinary chat.
 
 `vscode.githubEnvironmentServer: 1` in handshake metadata advertises protocol support, never a credential. An explicit resolution requests a new binding on the active owner-authenticated Mission Control connection. The host chooses the pre-provisioned endpoint; the client cannot supply a destination. Management and extension-host connections open independent streams. Each `vscode/githubEnvironmentServer/frame` notification belongs to a single binding. Flow control counts consumed payload bytes rather than serialized AHP sizes or Web PubSub publish acknowledgements. A transport change invalidates the binding instead of replaying pending editor data. VS Code Server handles its own reconnection after fresh admission.
 
-Treat these messages as confidential, including the server-specific handshake and data frames. Version 1 is local-only: the service can read the server credential and application bytes. Neither authentication-token sealing nor transcript exclusion protects those frames. There is no live provider. The engineering controls stay unavailable without independently verified client identity, protected traffic, active registration, current policy and trusted server provisioning. Never configure these from a workspace, a command argument or a remote request. An incompatible protected transport needs distinct negotiation, not an automatic fallback to version 1.
+Version 1 is local-only: the service can read the server credential and application bytes. Neither authentication-token sealing nor transcript exclusion protects those frames. Live support requires independently verified client identity, protected traffic, an active registration, current policy, explicit owner consent and trusted server provisioning. Never configure these from a workspace, a command argument or a remote request. An incompatible protected transport needs distinct negotiation, not a fallback to version 1.
 
 Before any registration-preserving trial, identify the existing sharing product and launch kind using the owner's normal product and sharing status. A display name, machine name or successful local build does not prove registration identity. Do not launch a second host against the owner's profile, copy the registration file or create a replacement. Stop if the original registration, ownership, compatible signed artifacts or a supported reversible update cannot be verified.
 
@@ -76,24 +76,18 @@ node --import ./test/integration/ghenv/register.mts ./test/integration/ghenv/ser
 
 The check starts a real VS Code Server on a generated local named pipe (Windows) or private Unix socket. It uses the Core resolver and managed socket handshake through the local service fixture, checks the server PID, verifies a file transfer in both directions, and waits for a separate extension host to report ready and exit. It does not need a desktop window, a packaged resolver extension, sign-in or sharing. It stops before activating workspace extensions, so it does not test editor features such as Git or debugging.
 
-Append `--supervised` on macOS to start the server only after the test owner approves through local management IPC. This checks startup, authenticated management, the child lifecycle, owner Stop and a subsequent ping over the original connection. The source-checkout verifier is a test double, not distribution evidence. The supervised Windows path must refuse startup without independent Windows pipe ownership and file access checks; the standalone Windows check above is not a substitute.
+Append `--supervised` on macOS to start the server only after the test owner approves through fixture IPC. This checks startup, authenticated management, the child lifecycle, owner Stop and a subsequent ping over the original connection. The source-checkout verifier is a test double, not distribution evidence. The supervised Windows path must refuse startup without independent Windows pipe ownership and file access checks; the standalone Windows check above is not a substitute.
 
 The full macOS fixture launches the source-built VS Code Server on a private socket and a disposable development editor. The browser run uses the local vscode.dev development workbench, installed Chrome and a local build of the extension without its optional Marketplace extension pack. Only the generated project is trusted for the workflow checks.
 
-| Mode | What is exercised |
-|---|---|
-| Default | Direct fixture IPC to the private server, for diagnosing the managed authority handshake. |
-| `--relay` | Historical control: in-memory AHP pair with test-only methods and Web PubSub codecs. |
-| `--service` | Production AHP client, relay transport, Mission Control lane, protocol handler, binding and host IPC endpoint. The editor test bridge carries only the simulated Web PubSub service traffic and local bootstrap. A fixture supplies synthetic discovery, identity, owner consent and service sockets. Neither a real account nor an external service is used. |
+The runner always exercises the production AHP client, Web PubSub transport, Mission Control lane, protocol handler, binding and host IPC endpoint. Only the outer service and test identities, discovery and consent are simulated. Both clients must reconnect their management and extension-host streams, retain an unsaved edit and get a fresh response from the same workspace extension host. The old `--service` flag is optional; the separate `--relay` model is no longer supported.
 
 From the Core root, use a matching `pnpm run build-fast`, `pnpm run electron`, `pnpm run gulp node` and, for web, `pnpm run compile-web`. Supply the packaged extension directory and, for web, the built development embedder checkout:
 
 ```sh
-node --import ./test/integration/ghenv/register.mts --test test/integration/ghenv/*.test.mts
+node --import ./test/integration/ghenv/register.mts --test --test-timeout=20000 test/integration/ghenv/service.test.mts
 node test/integration/ghenv/run.mts /path/to/remote-tunnels/extension
-node test/integration/ghenv/run.mts /path/to/remote-tunnels/extension --relay
-node test/integration/ghenv/run.mts /path/to/remote-tunnels/extension --service
-node test/integration/ghenv/run.mts /path/to/remote-tunnels/extension --service --web=/path/to/vscode-dev
+node test/integration/ghenv/run.mts /path/to/remote-tunnels/extension --web=/path/to/vscode-dev
 ```
 
 The runner checks the server's launch records against a workspace-only extension's process and per-run challenge. Append `--inspect-window` to keep the fixture open for manual checks. Stop the runner to remove its temporary profiles and project.

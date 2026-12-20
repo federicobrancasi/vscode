@@ -27,7 +27,6 @@ import { IRemoteTunnelStartOptions, RemoteTunnelCommandIds, RemoteTunnelStartRes
 import { RemoteConnectionsActionViewItem } from './toggleRemoteConnectionsActionViewItem.js';
 import { GitHubEnvironmentDevTunnelContribution } from './gitHubEnvironmentDevTunnel.js';
 import { GitHubEnvironmentRelayTestContribution } from './gitHubEnvironmentRelayTest.js';
-import { MissionControlEditorAccessContribution } from './missionControlEditorAccess.js';
 import { getRemoteConnectionsToggleFailure, getRemoteTunnelAccessState, RemoteConnectionsCompactMenuSettingId, RemoteConnectionsFailureReason, RemoteConnectionsOfferDevTunnelSettingId, RemoteConnectionsShowConnectedDevicesSettingId, RemoteConnectionsToggleResult } from './remoteConnectionsSharing.js';
 
 export const TUNNEL_HOST_SHARING_KEY = 'tunnelHostSharing';
@@ -278,7 +277,6 @@ registerAction2(class ToggleRemoteConnectionsAction extends Action2 {
 
 registerWorkbenchContribution2(TunnelHostContribution.ID, TunnelHostContribution, WorkbenchPhase.AfterRestored);
 registerWorkbenchContribution2(GitHubEnvironmentDevTunnelContribution.ID, GitHubEnvironmentDevTunnelContribution, WorkbenchPhase.AfterRestored);
-registerWorkbenchContribution2(MissionControlEditorAccessContribution.ID, MissionControlEditorAccessContribution, WorkbenchPhase.AfterRestored);
 registerWorkbenchContribution2(GitHubEnvironmentRelayTestContribution.ID, GitHubEnvironmentRelayTestContribution, WorkbenchPhase.AfterRestored);
 
 Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).registerConfiguration({

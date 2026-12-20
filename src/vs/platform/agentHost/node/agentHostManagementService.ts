@@ -11,7 +11,6 @@ import { ITelemetryService } from '../../telemetry/common/telemetry.js';
 import { type AuthenticateParams, type IAgentHostShutdownOptions, type AgentCanvasDefinitionSnapshot, type AgentProvider, type IAgentCanvasCloseRequest, type IAgentCanvasOpenRequest, type AgentCanvasOpenAnswer, type AgentCanvasOpenResult, IAgentCreateChatRequestOptions, IAgentCreateSessionConfig, type IAgentExtensionInventory, type IAgentManagedPluginRetryEntry } from '../common/agent.js';
 import { IAgentHostInspectInfo, IAgentHostManagedSettingsDiagnostics, IAgentHostManagementService, IAgentHostNetworkDiagnosticsInfo, IAgentHostNetworkFetchResult, IAgentHostProviderSessionActivity, IAgentHostSocketInfo, IAgentService, IConnectionTrackerService, type AgentHostDebugLogsArtifactKind, type AgentHostDevTunnelResponse, type IAgentHostDebugLogsArtifact, type IAgentHostDebugLogsChunk, type IAgentHostDevTunnelRequest, type IMissionControlOptions, type IMissionControlCredentialSealingRequest } from '../common/agentService.js';
 import type { IAgentHostDevTunnelStatus } from '../common/meta/agentHostDevTunnelMeta.js';
-import type { IMissionControlEditorAccess, MissionControlEditorAccessStatus } from '../common/missionControlEditorAccess.js';
 import type { AgentHostDevTunnelSharing } from './agentHostDevTunnelSharing.js';
 import { sealMissionControlCredential } from './missionControl/missionControlAuthentication.js';
 import { MissionControlEnvironment } from './missionControl/missionControlEnvironment.js';
@@ -27,14 +26,9 @@ const SHUTDOWN_DRAIN_TIMEOUT_MS = 1000;
 const PROVIDER_SHUTDOWN_TIMEOUT_MS = 1500;
 const SHUTDOWN_FLUSH_TIMEOUT_MS = 2500;
 
-function isEditorAccessRequestId(id: string): boolean {
-	return typeof id === 'string' && id.length > 0 && id.length <= 128 && id.trim() === id;
-}
-
 export class AgentHostManagementService implements IAgentHostManagementService {
 	declare readonly _serviceBrand: undefined;
 	private _missionControl: MissionControlEnvironment | undefined;
-	private _missionControlEditorAccess: IMissionControlEditorAccess | undefined;
 	private _devTunnelSharing: AgentHostDevTunnelSharing | undefined;
 
 	private _shutdownPromise: Promise<void> | undefined;
@@ -59,54 +53,6 @@ export class AgentHostManagementService implements IAgentHostManagementService {
 
 	setMissionControl(service: MissionControlEnvironment | undefined): void {
 		this._missionControl = service;
-	}
-
-	/** Bound once during composition, before the management channel is registered. */
-	setMissionControlEditorAccess(access: IMissionControlEditorAccess | undefined): void {
-		// ProxyChannel dispatches by name; a serialized argument cannot supply the required event function.
-		if (this._missionControlEditorAccess || (access !== undefined && typeof access?.onDidChange !== 'function')) {
-			throw new Error('Invalid Mission Control editor access binding.');
-		}
-		this._missionControlEditorAccess = access;
-	}
-
-	get onDidChangeMissionControlEditorAccess(): Event<MissionControlEditorAccessStatus> {
-		return this._missionControlEditorAccess?.onDidChange ?? Event.None;
-	}
-
-	async getMissionControlEditorAccessStatus(): Promise<MissionControlEditorAccessStatus> {
-		return !this._shuttingDown && this._missionControlEditorAccess ? this._missionControlEditorAccess.getStatus() : { state: 'unavailable' };
-	}
-
-	startMissionControlEditorAccess(): Promise<void> {
-		return this._runMutation(async () => {
-			if (!this._missionControlEditorAccess) {
-				throw new Error('Mission Control editor access is unavailable.');
-			}
-			await this._missionControlEditorAccess.start();
-		});
-	}
-
-	claimMissionControlEditorAccess(requestId: string): Promise<boolean> {
-		return this._runMutation(async () => {
-			if (!this._missionControlEditorAccess || !isEditorAccessRequestId(requestId)) {
-				return false;
-			}
-			return this._missionControlEditorAccess.claim(requestId);
-		});
-	}
-
-	respondMissionControlEditorAccess(requestId: string, approved: boolean): Promise<void> {
-		return this._runMutation(async () => {
-			if (!this._missionControlEditorAccess || !isEditorAccessRequestId(requestId) || typeof approved !== 'boolean') {
-				throw new Error('Invalid Mission Control editor access response.');
-			}
-			await this._missionControlEditorAccess.respond(requestId, approved);
-		});
-	}
-
-	stopMissionControlEditorAccess(): Promise<void> {
-		return this._runMutation(async () => this._missionControlEditorAccess?.stop());
 	}
 
 	async configureMissionControl(options: IMissionControlOptions | undefined, withdrawingAccountId?: string): ReturnType<IAgentHostManagementService['configureMissionControl']> {
@@ -356,14 +302,10 @@ export class AgentHostManagementService implements IAgentHostManagementService {
 	}
 
 	private async _doShutdown(options: IAgentHostShutdownOptions | undefined): Promise<void> {
-		const mutations = [...this._inflightMutations];
-		if (this._missionControlEditorAccess) {
-			mutations.push(this._missionControlEditorAccess.stop());
-		}
 		const protocolDrain = raceTimeout(this._shutdownProtocolIngress(), SHUTDOWN_DRAIN_TIMEOUT_MS, () => {
 			this._logService.warn(`Agent Host protocol requests did not finish within ${SHUTDOWN_DRAIN_TIMEOUT_MS}ms during shutdown.`);
 		}).catch(error => this._logService.error('Agent Host protocol shutdown failed.', error));
-		const managementDrain = raceTimeout(Promises.settled(mutations), SHUTDOWN_DRAIN_TIMEOUT_MS, () => {
+		const managementDrain = raceTimeout(Promises.settled([...this._inflightMutations]), SHUTDOWN_DRAIN_TIMEOUT_MS, () => {
 			this._logService.warn(`Agent Host management operations did not finish within ${SHUTDOWN_DRAIN_TIMEOUT_MS}ms during shutdown.`);
 		}).catch(error => this._logService.error('An in-flight Agent Host management operation failed during shutdown.', error));
 		await Promise.all([protocolDrain, managementDrain]);

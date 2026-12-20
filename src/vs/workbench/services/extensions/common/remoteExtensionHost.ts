@@ -151,10 +151,17 @@ export class RemoteExtensionHost extends Disposable implements IExtensionHost {
 				}));
 
 				protocol.onSocketClose(() => {
-					// A local resolver under development must survive a transient disconnect of the remote it resolves.
+					if (!this._isExtensionDevHost) {
+						return;
+					}
+					// Web embedders need not specify a development kind. Keep local resolvers alive through reconnect.
+					const extensions = this.extensions;
+					const developing = extensions?.allExtensions.filter(extension => extension.isUnderDevelopment);
 					const kinds = this._environmentService.extensionDevelopmentKind;
-					const localOnly = kinds?.length === 1 && (kinds[0] === 'ui' || kinds[0] === 'web');
-					if (this._isExtensionDevHost && !localOnly) {
+					const localOnly = extensions && developing?.length
+						? !developing.some(extension => extensions.containsExtension(extension.identifier))
+						: kinds?.length && kinds.every(kind => kind === 'ui' || kind === 'web');
+					if (!localOnly) {
 						this._onExtHostConnectionLost(reconnectionToken);
 					}
 				});

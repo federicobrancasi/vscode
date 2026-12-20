@@ -4,20 +4,53 @@
  *--------------------------------------------------------------------------------------------*/
 
 import assert from 'assert';
-import { disposableTimeout, timeout } from '../../../../base/common/async.js';
+import { DeferredPromise, disposableTimeout, timeout } from '../../../../base/common/async.js';
 import { VSBuffer } from '../../../../base/common/buffer.js';
+import { isCancellationError } from '../../../../base/common/errors.js';
 import { Emitter } from '../../../../base/common/event.js';
 import { DisposableStore } from '../../../../base/common/lifecycle.js';
 import { SocketCloseEvent } from '../../../../base/parts/ipc/common/ipc.net.js';
 import { mock } from '../../../../base/test/common/mock.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
 import { RemoteSocketHalf } from '../../../../platform/remote/common/managedSocket.js';
-import { MainThreadManagedSocket } from '../../browser/mainThreadManagedSockets.js';
+import { ManagedRemoteConnection } from '../../../../platform/remote/common/remoteAuthorityResolver.js';
+import { RemoteSocketFactoryService } from '../../../../platform/remote/common/remoteSocketFactoryService.js';
+import { MainThreadManagedSocket, MainThreadManagedSockets } from '../../browser/mainThreadManagedSockets.js';
 import { ExtHostManagedSocketsShape } from '../../common/extHost.protocol.js';
+import { SingleProxyRPCProtocol } from '../common/testRPCProtocol.js';
 
 suite('MainThreadManagedSockets', () => {
 
 	const ds = ensureNoDisposablesAreLeakedInTestSuite();
+
+	for (const stage of ['open', 'upgrade'] as const) {
+		test(`unregistering a factory discards a late ${stage} reply`, async () => {
+			const reply = new DeferredPromise<number>();
+			const upgrading = new DeferredPromise<void>();
+			const service = new RemoteSocketFactoryService();
+			const ended: number[] = [];
+			const bridge = ds.add(new MainThreadManagedSockets(SingleProxyRPCProtocol({
+				$openRemoteSocket: () => reply.p,
+				$remoteSocketWrite: () => upgrading.complete(),
+				$remoteSocketEnd: (id: number) => ended.push(id),
+			}), service));
+			await bridge.$registerSocketFactory(1);
+			const rejected = assert.rejects(service.connect(new ManagedRemoteConnection(1), '/', '', stage), isCancellationError);
+			if (stage === 'upgrade') {
+				await reply.complete(7);
+				await upgrading.p;
+				bridge.$onDidManagedSocketHaveData(7, VSBuffer.fromString('HTTP/1.1 101 Switching Protocols\r\n\r\n'));
+			}
+			await bridge.$unregisterSocketFactory(1);
+			if (stage === 'open') {
+				await reply.complete(7);
+			}
+			await rejected;
+			assert.deepStrictEqual({ upgraded: upgrading.isSettled, ended }, stage === 'upgrade'
+				? { upgraded: true, ended: [7] }
+				: { upgraded: false, ended: [] });
+		});
+	}
 
 	suite('ManagedSocket', () => {
 		let extHost: ExtHostMock;

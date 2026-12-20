@@ -11,7 +11,7 @@ import { observableValue } from '../../../base/common/observable.js';
 import { generateUuid } from '../../../base/common/uuid.js';
 import { localize } from '../../../nls.js';
 import type { IGitHubEnvironmentServer, IGitHubEnvironmentServerStream } from '../common/agentService.js';
-import { gitHubEnvironmentMaxStreams, gitHubEnvironmentWindowBytes, readGitHubEnvironmentServerFrame, type GitHubEnvironmentServerFrame } from '../common/gitHubEnvironmentServerProtocol.js';
+import { gitHubEnvironmentAccessLifetime, gitHubEnvironmentMaxStreams, readGitHubEnvironmentServerFrame, type GitHubEnvironmentServerFrame } from '../common/gitHubEnvironmentServerProtocol.js';
 import { GitHubEnvironmentStreamPool } from '../common/gitHubEnvironmentServerStream.js';
 
 /** One resolution on one authenticated lane. Never carry a binding across a transport reconnect. */
@@ -19,7 +19,7 @@ export class GitHubEnvironmentServerClient extends Disposable {
 	private readonly _id = generateUuid();
 	private readonly _bound = new DeferredPromise<void>();
 	private readonly _pending = new Map<number, DeferredPromise<IGitHubEnvironmentServerStream>>();
-	private readonly _pool = this._register(new GitHubEnvironmentStreamPool(frame => this._send({ ...frame, binding: this._id }), gitHubEnvironmentWindowBytes));
+	private readonly _pool = this._register(new GitHubEnvironmentStreamPool(frame => this._send({ ...frame, binding: this._id })));
 	private _nextStream = 0;
 	private _expiresAt = 0;
 	private _notify = false;
@@ -46,15 +46,16 @@ export class GitHubEnvironmentServerClient extends Disposable {
 			}
 		}));
 		this._register(lifetime.onCancellationRequested(() => this.dispose()));
-		const timeout = this._register(disposableTimeout(() => this.dispose(), 30_000));
+		// Binding includes the owner's decision and server startup, not just opening a socket.
+		const timeout = disposableTimeout(() => this.dispose(), gitHubEnvironmentAccessLifetime);
+		this._notify = true;
 		try {
-			try {
-				this._notify = true;
-				this._send({ binding: this._id, kind: 'bind' });
-			} catch (error) {
-				this._notify = false;
-				this._bound.error(error);
-			}
+			this._send({ binding: this._id, kind: 'bind' });
+		} catch (error) {
+			this._notify = false;
+			this._bound.error(error);
+		}
+		try {
 			await this._bound.p;
 		} finally {
 			timeout.dispose();
@@ -119,7 +120,7 @@ export class GitHubEnvironmentServerClient extends Disposable {
 			this._pending.delete(frame.stream);
 			if (frame.kind === 'ready') {
 				try {
-					pending.complete(this._pool.openPipelined(frame.stream));
+					pending.complete(this._pool.open(frame.stream));
 					return;
 				} catch (error) {
 					pending.error(error);
@@ -127,8 +128,12 @@ export class GitHubEnvironmentServerClient extends Disposable {
 			} else {
 				pending.error(new Error(localize('ghenv.refused', "The GitHub Environment server refused the connection.")));
 			}
-		} else if (frame.kind !== 'ready' && frame.kind !== 'open' && this._pool.has(frame.stream)) {
-			this._pool.receive(frame);
+		} else if (this._pool.has(frame.stream)) {
+			if (frame.kind === 'ready' || frame.kind === 'open') {
+				this._pool.reset(frame.stream);
+			} else {
+				this._pool.receive(frame);
+			}
 			return;
 		}
 		if (frame.kind !== 'reset') {

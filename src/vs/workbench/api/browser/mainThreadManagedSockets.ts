@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { VSBuffer } from '../../../base/common/buffer.js';
+import { CancellationError } from '../../../base/common/errors.js';
 import { Emitter, Event } from '../../../base/common/event.js';
 import { Disposable, DisposableMap, DisposableStore } from '../../../base/common/lifecycle.js';
 import { ISocket, SocketCloseEventType } from '../../../base/parts/ipc/common/ipc.net.js';
@@ -45,6 +46,10 @@ export class MainThreadManagedSockets extends Disposable implements MainThreadMa
 
 					const factoryId = connectTo.id;
 					that._proxy.$openRemoteSocket(factoryId).then(socketId => {
+						// The factory may have closed its sockets before the open reply arrived.
+						if (store.isDisposed) {
+							return reject(new CancellationError());
+						}
 						const half: RemoteSocketHalf = {
 							onClose: new Emitter(),
 							onData: new Emitter(),
@@ -55,6 +60,11 @@ export class MainThreadManagedSockets extends Disposable implements MainThreadMa
 						MainThreadManagedSocket.connect(socketId, that._proxy, path, query, debugLabel, half)
 							.then(
 								socket => {
+									if (store.isDisposed || !that._remoteSockets.has(socketId)) {
+										that._remoteSockets.delete(socketId);
+										socket.dispose();
+										return reject(new CancellationError());
+									}
 									store.add(Event.once(socket.onDidDispose)(() => that._remoteSockets.delete(socketId)));
 									resolve(socket);
 								},

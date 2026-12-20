@@ -10,13 +10,15 @@ import { homedir, tmpdir } from 'os';
 import { createInterface } from 'readline';
 import { DeferredPromise, raceCancellationError, raceTimeout } from '../../../../base/common/async.js';
 import { VSBuffer } from '../../../../base/common/buffer.js';
-import { CancellationToken, CancellationTokenSource, cancelOnDispose } from '../../../../base/common/cancellation.js';
+import { CancellationToken, CancellationTokenSource } from '../../../../base/common/cancellation.js';
 import { Emitter, type Event } from '../../../../base/common/event.js';
 import { DisposableStore, type IDisposable } from '../../../../base/common/lifecycle.js';
 import { Schemas } from '../../../../base/common/network.js';
 import { isAbsolute, join } from '../../../../base/common/path.js';
+import { killTree } from '../../../../base/node/processes.js';
 import { createRandomIPCHandle } from '../../../../base/parts/ipc/node/ipc.net.js';
 import type { IGitHubEnvironmentServer } from '../../common/agentService.js';
+import { gitHubEnvironmentAccessLifetime } from '../../common/gitHubEnvironmentServerProtocol.js';
 import { MissionControlServerEndpoint } from './missionControlServerEndpoint.js';
 
 export interface IMissionControlServerSession extends IDisposable {
@@ -120,13 +122,13 @@ export class MissionControlServerSupervisor {
 			}
 
 			CancellationToken.throwIfCanceled(startup.token);
-			endpoint = new MissionControlServerEndpoint(socket, connectionToken);
+			endpoint = new MissionControlServerEndpoint(socket, connectionToken, isWindows ? t => this._verifyPrivate(socket, 'pipe', t, session?.pid) : undefined);
 			const child = launch(this._artifact, run, socket, tokenFile);
 			if (!child.pid) {
 				child.on('error', () => { /* spawn failed */ });
 				throw new Error('Server spawn failed');
 			}
-			session = supervise(child, child.pid, run, endpoint, token, t => this._verifyPrivate(socket, 'pipe', t, child.pid));
+			session = supervise(child, child.pid, run, endpoint, token);
 			await raceCancellationError(waitForServer(child, session, socket, startup.token), startup.token);
 			await fs.unlink(tokenFile);
 			CancellationToken.throwIfCanceled(startup.token);
@@ -135,13 +137,17 @@ export class MissionControlServerSupervisor {
 			}
 			return session;
 		} catch {
-			if (session) {
-				await session.stop();
-			} else {
-				endpoint?.dispose();
-				if (run) {
-					await removeRun(run);
+			try {
+				if (session) {
+					await session.stop();
+				} else {
+					endpoint?.dispose();
+					if (run) {
+						await removeRun(run);
+					}
 				}
+			} catch {
+				// A failed cleanup must not replace the cancellation or the generic failure below.
 			}
 			CancellationToken.throwIfCanceled(token);
 			// Neither provisioning errors nor native process and filesystem errors may expose local paths or credentials.
@@ -176,7 +182,9 @@ function launch(artifact: IServerArtifact, run: string, socket: string, tokenFil
 	const home = join(run, 'home');
 	return spawn(artifact.nodePath, [
 		join(artifact.root, 'out', 'server-main.js'), '--start-server', `--socket-path=${socket}`, `--connection-token-file=${tokenFile}`,
-		`--server-data-dir=${join(run, 'server')}`, `--extensions-dir=${join(run, 'extensions')}`, '--disable-telemetry', '--force-disable-user-env'
+		`--server-data-dir=${join(run, 'server')}`, `--extensions-dir=${join(run, 'extensions')}`, '--disable-telemetry', '--force-disable-user-env',
+		// If this host dies without stopping it, the server exits once no editor is connected or can still reconnect.
+		'--enable-remote-auto-shutdown', `--reconnection-grace-time=${gitHubEnvironmentAccessLifetime / 1000}`,
 	], {
 		cwd: artifact.root, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
 		env: {
@@ -223,59 +231,46 @@ async function waitForServer(child: ReturnType<typeof launch>, session: IMission
 	}
 }
 
-function supervise(child: ReturnType<typeof launch>, pid: number, run: string, endpoint: MissionControlServerEndpoint, token: CancellationToken, verifyPipe: (token: CancellationToken) => Promise<void>): IRunningSession {
+function supervise(child: ReturnType<typeof launch>, pid: number, run: string, endpoint: MissionControlServerEndpoint, token: CancellationToken): IRunningSession {
 	const store = new DisposableStore();
 	const onDidExit = store.add(new Emitter<void>());
-	const access = store.add(new DisposableStore());
-	const lifetime = cancelOnDispose(access);
-	access.add(endpoint);
-	const server: IGitHubEnvironmentServer = isWindows ? {
-		connectionToken: endpoint.connectionToken,
-		openStream: async token => {
-			const pending = new DisposableStore();
-			try {
-				const opening = CancellationToken.any([token, lifetime], pending);
-				await verifyPipe(opening);
-				return await endpoint.openStream(opening);
-			} finally {
-				pending.dispose();
-			}
-		},
-	} : endpoint;
-	const exited = new DeferredPromise<boolean>();
-	const stopped = new DeferredPromise<void>();
-	const terminate = (signal: NodeJS.Signals) => {
+	const exited = new DeferredPromise<void>();
+	let stopping: Promise<void> | undefined;
+	/**
+	 * Only an unreaped server still owns its PID. On POSIX the repository helper signals its live tree from the leaves up,
+	 * so no descendant is orphaned before it is found. Windows parent IDs can be stale, so only the server is ended there.
+	 */
+	const terminate = async () => {
+		if (!isWindows && !exited.isSettled) {
+			await killTree(pid, true, () => { /* Failures fall back to the server alone. */ }).catch(() => { /* Likewise. */ });
+		}
 		try {
 			if (!exited.isSettled) {
-				child.kill(signal);
+				child.kill('SIGKILL');
 			}
 		} catch { /* Only the exit event confirms termination. */ }
 	};
-	const onHostExit = () => terminate('SIGKILL');
-	const shutdown = async () => {
-		terminate('SIGTERM');
-		if (!await raceTimeout(exited.p, 1_000)) {
-			terminate('SIGKILL');
-			await exited.p;
-		}
-		await removeRun(run);
-		return true;
-	};
-	const waitForShutdown = async () => {
-		if (!await raceTimeout(shutdown(), stopTimeout)) {
-			throw new Error('Unable to confirm VS Code Server shutdown');
-		}
-	};
+	// On POSIX the tree terminator starts synchronously and outlives this process.
+	const onHostExit = () => { void terminate(); };
 	const stop = () => {
-		if (!access.isDisposed) {
-			access.dispose();
-			stopped.settleWith(waitForShutdown());
+		if (!stopping) {
+			endpoint.dispose();
+			stopping = raceTimeout((async () => {
+				await terminate();
+				await exited.p;
+				await removeRun(run);
+				return true;
+			})(), stopTimeout).then(stopped => {
+				if (!stopped) {
+					throw new Error('Unable to confirm VS Code Server shutdown');
+				}
+			});
 		}
-		return stopped.p;
+		return stopping;
 	};
 	const dispose = () => { void stop().catch(() => { /* stop() reports failure to awaiting callers */ }); };
 	const onExit = () => {
-		exited.complete(true);
+		exited.complete();
 		process.off('exit', onHostExit);
 		dispose();
 		onDidExit.fire();
@@ -287,8 +282,8 @@ function supervise(child: ReturnType<typeof launch>, pid: number, run: string, e
 	process.once('exit', onHostExit);
 	store.add(token.onCancellationRequested(dispose));
 	return {
-		pid, server, onDidExit: onDidExit.event, stop, dispose,
-		get running() { return !access.isDisposed && !child.killed && child.exitCode === null && child.signalCode === null; },
+		pid, server: endpoint, onDidExit: onDidExit.event, stop, dispose,
+		get running() { return !stopping && child.exitCode === null && child.signalCode === null; },
 	};
 }
 

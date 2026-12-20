@@ -10,7 +10,6 @@ import { disposableLongTimeout, raceTimeout, Sequencer, timeout } from '../../..
 import { CancellationToken, cancelOnDispose } from '../../../../base/common/cancellation.js';
 import { combinedDisposable, Disposable, DisposableStore, MutableDisposable, toDisposable, type IDisposable } from '../../../../base/common/lifecycle.js';
 import { Emitter, type Event } from '../../../../base/common/event.js';
-import { observableValue, type IObservable } from '../../../../base/common/observable.js';
 import { StopWatch } from '../../../../base/common/stopwatch.js';
 import { Promises as FSPromises } from '../../../../base/node/pfs.js';
 import { CloudSandboxRequestError } from '../../common/cloudSandboxAgentHost.js';
@@ -27,7 +26,6 @@ import { MissionControlProtocolServer, type IMissionControlRelayDetails, type IM
 import { MissionControlAuthentication, MissionControlSealing, resolveMissionControlOwner } from './missionControlAuthentication.js';
 import { MissionControlSessionMirror } from './missionControlSessionMirror.js';
 import type { AhpJsonlLogger } from '../../common/ahpJsonlLogger.js';
-import type { IMissionControlEditorRegistration } from './missionControlEditorAccess.js';
 import { MissionControlOwnerMismatchError, MissionControlPolicyDisabledError } from '../../common/missionControlEnvironment.js';
 import { evaluateRemoteControlPolicy, type IRemoteControlAuthContext } from '../../common/missionControlRemoteControlPolicy.js';
 import { CategorizedConnectionError, type CategorizedConnectionErrorCode } from '../../common/connectionTelemetry.js';
@@ -268,17 +266,7 @@ export class MissionControlEnvironment extends Disposable {
 	/** Fires with the reason when enterprise policy withdraws an existing registration. */
 	readonly onDidWithdrawForPolicy = this._onDidWithdrawForPolicy.event;
 
-	private readonly _approvedRegistration = observableValue<IMissionControlEditorRegistration | undefined>(this, undefined);
-	/**
-	 * Read-only status of the live registration that the latest current check-in confirmed while its remote-control policy
-	 * positively allowed sharing. `owner` is the canonical GitHub user id verified for the registering credential, which its
-	 * relay lanes authenticate as. It keeps the same object for the same registration, and clears on withdrawal,
-	 * reconfiguration, a policy change, a failed check-in, a closed relay, or when no check-in confirmed it recently.
-	 * Observing it never starts, refreshes or withdraws a registration.
-	 */
-	readonly approvedRegistration: IObservable<IMissionControlEditorRegistration | undefined> = this._approvedRegistration;
-	private readonly _approvalExpiry = this._register(new MutableDisposable<IDisposable>());
-	private _approval: { readonly generation: number; readonly registration: IMissionControlEditorRegistration } | undefined;
+	private _relayApprovedUntil = 0;
 
 	constructor(private readonly _host: IMissionControlEnvironmentHost) {
 		super();
@@ -295,7 +283,7 @@ export class MissionControlEnvironment extends Disposable {
 		if (_host.onDidChangeRemoteControlPolicy) {
 			this._register(_host.onDidChangeRemoteControlPolicy(() => {
 				this._policyRefresh++;
-				this._clearApproval();
+				this._relayApprovedUntil = 0;
 				if (this._options?.live) {
 					void this._checkIn().catch(this._host.onError);
 				}
@@ -329,8 +317,11 @@ export class MissionControlEnvironment extends Disposable {
 	get environmentId(): string | undefined { return this._environment?.id; }
 	get environmentName(): string { return this._options?.name ?? this._host.name; }
 	get isEnabled(): boolean { return this._options?.live === true; }
-	/** Whether a registration is configured with a loopback test endpoint rather than with Mission Control. */
-	get isLocalTestRegistration(): boolean { return this._options !== undefined && this._options.live !== true; }
+	/** Recheck the exact listener at the point of use, never just its account or environment name. */
+	getApprovedRelayOwner(relay: MissionControlProtocolServer): string | undefined {
+		return this.isEnabled && this._server.value === relay && !relay.isClosed && Date.now() < this._relayApprovedUntil
+			? this._canonicalOwner : undefined;
+	}
 	/** The GitHub account the environment is configured for. */
 	get accountId(): string | undefined { return this._options?.accountId; }
 	get isRepositoryMetadataEnabled(): boolean { return this._options?.disableRepositoryMetadata !== true; }
@@ -413,7 +404,7 @@ export class MissionControlEnvironment extends Disposable {
 	private _withdraw(): void {
 		this._configurationEpoch++;
 		this._generation++;
-		this._clearApproval();
+		this._relayApprovedUntil = 0;
 		this._options = undefined;
 		this._configurationWait.clear();
 		this._environment = undefined;
@@ -504,7 +495,7 @@ export class MissionControlEnvironment extends Disposable {
 				|| executionAuthenticationChanged
 				|| (this._options.useLocalCredentials === true) !== (options.useLocalCredentials === true)) {
 				this._generation++;
-				this._clearApproval();
+				this._relayApprovedUntil = 0;
 				this._handler.clear();
 				this._mirrorAttachment.clear();
 				this._server.clear();
@@ -791,7 +782,7 @@ export class MissionControlEnvironment extends Disposable {
 			}
 		} catch (error) {
 			if (generation === this._generation) {
-				this._clearApproval();
+				this._relayApprovedUntil = 0;
 				this._retryDelay = Math.min(30_000, this._retryDelay * 2);
 				if (error instanceof CloudSandboxRequestError) {
 					this._failureStartedAt ??= Date.now();
@@ -946,36 +937,15 @@ export class MissionControlEnvironment extends Disposable {
 		return true;
 	}
 
-	/**
-	 * Records a check-in that re-evaluated policy. A check-in superseded by a reconfiguration or by a policy change that
-	 * arrived while it was in flight leaves the current status alone; the follow-up check-in decides.
-	 */
+	/** A check-in superseded by a configuration or policy change cannot renew approval. */
 	private _confirmApproval(options: IMissionControlOptions, generation: number, policyRefresh: number, approved: boolean): void {
 		if (generation !== this._generation || this._options !== options || policyRefresh !== this._policyRefresh || this._store.isDisposed) {
 			return;
 		}
 		const environment = this._environment;
 		const owner = this._canonicalOwner;
-		const server = this._server.value;
-		// Only a policy evaluated for a live registration approves: loopback test registrations skip policy entirely.
-		// `parseEnvironment` maps `owner_id` and the legacy `user_id` to one owner, which check-in verified as canonical.
-		if (!approved || !options.live || !environment || !owner || environment.owner_id !== owner || environment.user_id !== owner
-			|| !this._sealing.value || !server || server.isClosed) {
-			this._clearApproval();
-			return;
-		}
-		let registration = this._approval?.generation === generation ? this._approval.registration : undefined;
-		if (registration?.owner !== owner || registration.environmentId !== environment.id) {
-			registration = { owner, environmentId: environment.id };
-			this._approval = { generation, registration };
-		}
-		this._approvalExpiry.value = disposableLongTimeout(() => this._clearApproval(), approvalLifetime);
-		this._approvedRegistration.set(registration, undefined);
-	}
-
-	private _clearApproval(): void {
-		this._approvalExpiry.clear();
-		this._approvedRegistration.set(undefined, undefined);
+		this._relayApprovedUntil = approved && options.live && this._sealing.value && owner
+			&& environment?.owner_id === owner && environment.user_id === owner ? Date.now() + approvalLifetime : 0;
 	}
 
 	private async _connectRelay(options: IMissionControlOptions, generation: number): Promise<void> {
@@ -1035,13 +1005,11 @@ export class MissionControlEnvironment extends Disposable {
 				}
 			},
 		);
+		this._relayApprovedUntil = 0;
 		this._server.value = server;
 		const connectionWatch = StopWatch.create(false);
 		let relayReady = false;
 		this._handler.value = combinedDisposable(this._host.attach(server, this._initialRoots ?? [], () => this._roots, () => this._options?.projects ?? this._roots, options.defaultDirectory), server.onClose(() => {
-			if (this._server.value === server) {
-				this._clearApproval();
-			}
 			if (generation === this._generation && !this._store.isDisposed && this._server.value === server && this._options) {
 				if (relayReady) {
 					const close = server.closeInfo;

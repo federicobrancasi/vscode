@@ -17,6 +17,7 @@ export function readGitHubEnvironmentRelayTestFrame(value: unknown): GitHubEnvir
 }
 
 export const gitHubEnvironmentServerMethod = 'vscode/githubEnvironmentServer/frame';
+export const gitHubEnvironmentAccessLifetime = 15 * 60_000;
 export const gitHubEnvironmentFrameBytes = 16 * 1024;
 export const gitHubEnvironmentWindowBytes = 512 * 1024;
 export const gitHubEnvironmentMaxStreams = 8;
@@ -44,6 +45,11 @@ function isFrameObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** VS Code Server's token alphabet with the editor protocol's wire limit. */
+export function isGitHubEnvironmentServerToken(value: unknown): value is string {
+	return typeof value === 'string' && /^[0-9A-Za-z_-]{1,1024}$/.test(value);
+}
+
 export function readGitHubEnvironmentServerFrame(value: unknown): GitHubEnvironmentServerFrame | undefined {
 	if (!isFrameObject(value) || typeof value.binding !== 'string' || !isUUID(value.binding)) {
 		return undefined;
@@ -52,7 +58,7 @@ export function readGitHubEnvironmentServerFrame(value: unknown): GitHubEnvironm
 	if (kind === 'bind' || kind === 'revoke') {
 		return { binding, kind };
 	}
-	if (kind === 'bound' && typeof value.connectionToken === 'string' && /^[0-9A-Za-z_-]{1,1024}$/.test(value.connectionToken) && isOffset(value.expiresAt)) {
+	if (kind === 'bound' && isGitHubEnvironmentServerToken(value.connectionToken) && isOffset(value.expiresAt)) {
 		return { binding, kind, connectionToken: value.connectionToken, expiresAt: value.expiresAt };
 	}
 	if (!isOffset(value.stream) || value.stream === 0) {

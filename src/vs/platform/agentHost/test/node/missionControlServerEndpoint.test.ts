@@ -8,7 +8,7 @@ import { randomBytes } from 'crypto';
 import { promises as fs } from 'fs';
 import { createServer, type Server, type Socket } from 'net';
 import { tmpdir } from 'os';
-import { DeferredPromise } from '../../../../base/common/async.js';
+import { DeferredPromise, raceCancellationError } from '../../../../base/common/async.js';
 import { VSBuffer } from '../../../../base/common/buffer.js';
 import { CancellationToken, CancellationTokenSource } from '../../../../base/common/cancellation.js';
 import { isCancellationError } from '../../../../base/common/errors.js';
@@ -92,11 +92,11 @@ suite('MissionControlServerEndpoint', () => {
 
 		assert.deepStrictEqual({
 			paths: ['s.sock', `${directory}/../${basename(directory)}/s.sock`, '\\\\.\\pipe\\vscode-test'].map(target => construct(target)),
-			tokens: ['', 'not a token', 'tökén'].map(token => construct(path, token)),
+			tokens: ['', 'not a token', 'tökén', 'a'.repeat(1025)].map(token => construct(path, token)),
 			opened: await Promise.all([join(directory, 'missing'), join(directory, 'file'), join(directory, 'link'), shared, path].map(open)),
 		}, {
 			paths: [invalidPath, invalidPath, invalidPath],
-			tokens: Array(3).fill('Invalid VS Code Server connection token'),
+			tokens: Array(4).fill('Invalid VS Code Server connection token'),
 			opened: ['Unable to find the VS Code Server socket (ENOENT)', notPrivate, notPrivate, notPrivate, 'opened'],
 		});
 	});
@@ -190,6 +190,7 @@ suite('MissionControlServerEndpoint', () => {
 		const stream = await endpoint.openStream(CancellationToken.None);
 		// Larger than the paused peer's socket buffers, so the write stays pending.
 		const pending = [stream.read(), stream.write(VSBuffer.alloc(3 * 1024 * 1024)), stream.drain()].map(outcome);
+		const overCapacity = await outcome(stream.write(VSBuffer.alloc(2 * 1024 * 1024)));
 		stream.dispose();
 		const disposed = await Promise.all([...pending, outcome(stream.read()), outcome(stream.write(VSBuffer.fromString('late')))]);
 
@@ -203,17 +204,38 @@ suite('MissionControlServerEndpoint', () => {
 		endpoint.dispose();
 
 		assert.deepStrictEqual({
+			overCapacity,
 			disposed,
 			cancelledOpen: await cancelledOpen,
 			withdrawnRead: await withdrawnRead,
 			pendingOpen: await pendingOpen,
 			afterWithdrawal: await opened(endpoint.openStream(CancellationToken.None)),
 		}, {
+			overCapacity: 'VS Code Server stream write capacity exceeded',
 			disposed: [undefined, closed, closed, undefined, closed],
 			cancelledOpen: 'cancelled',
 			withdrawnRead: undefined,
 			pendingOpen: 'cancelled',
 			afterWithdrawal: 'cancelled',
 		});
+	});
+
+	test('a supplied server check gates every open and is cancelled when the endpoint is withdrawn', async () => {
+		const path = await listen();
+		let check: (token: CancellationToken) => Promise<void> = async () => { };
+		const endpoint = store.add(new MissionControlServerEndpoint(path, 'fixture-token', token => check(token)));
+		const allowed = await opened(endpoint.openStream(CancellationToken.None));
+		check = async () => { throw new Error('Unverified server'); };
+		const refused = await opened(endpoint.openStream(CancellationToken.None));
+		const checking = new DeferredPromise<void>();
+		check = token => {
+			checking.complete();
+			return raceCancellationError(new Promise<void>(() => { }), token);
+		};
+		const withdrawn = opened(endpoint.openStream(CancellationToken.None));
+		await checking.p;
+		endpoint.dispose();
+
+		assert.deepStrictEqual({ allowed, refused, withdrawn: await withdrawn }, { allowed: 'opened', refused: 'Unverified server', withdrawn: 'cancelled' });
 	});
 });

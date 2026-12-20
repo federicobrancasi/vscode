@@ -1219,11 +1219,18 @@ export class ProtocolServerHandler extends Disposable implements IAgentHostClien
 	}
 
 	private _tryCaptureActiveRelayAuthorization(client: IConnectedClient): (() => void) | undefined {
-		if (client.disposables.isDisposed || this._getActiveClient(client.clientId) !== client || !client.transport.relayAuthentication?.authenticated) {
+		const active = () => !client.disposables.isDisposed && this._getActiveClient(client.clientId) === client;
+		if (!active() || !client.transport.relayAuthentication?.authenticated) {
 			return undefined;
 		}
 		try {
-			return this._captureRelayAuthorization(client);
+			const check = this._captureRelayAuthorization(client);
+			return () => {
+				if (!active()) {
+					throw new CancellationError();
+				}
+				check();
+			};
 		} catch (error) {
 			if (error instanceof ProtocolError && error.code === AHP_AUTH_REQUIRED) {
 				return undefined;
@@ -1254,67 +1261,45 @@ export class ProtocolServerHandler extends Disposable implements IAgentHostClien
 			this._logService.trace('[ProtocolServer] Ignoring an invalid GitHub Environment server frame');
 			return;
 		}
-		if (!client.gitHubEnvironmentServer) {
-			if (frame.kind !== 'bind') {
+		if (frame.kind !== 'bind') {
+			if (frame.kind === 'revoke') {
+				access.cancel(client.transport, frame.binding);
+			}
+			client.gitHubEnvironmentServer?.receive(frame);
+			return;
+		}
+		const send = (params: GitHubEnvironmentServerFrame) => client.channels.send({ jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params });
+		const check = this._tryCaptureActiveRelayAuthorization(client);
+		const bind = async () => {
+			const approved = check && await access.request(client.transport, frame.binding, check);
+			if (client.disposables.isDisposed) {
 				return;
 			}
-			client.gitHubEnvironmentServer = client.disposables.add(new GitHubEnvironmentServerHost(access.grant, {
-				send: value => this._sendGitHubEnvironmentServerFrame(client, value),
+			if (!approved) {
+				send({ kind: 'revoke', binding: frame.binding });
+				return;
+			}
+			client.gitHubEnvironmentServer ??= client.disposables.add(new GitHubEnvironmentServerHost(access.grant, {
+				send,
 				captureAuthorization: candidate => this._captureGitHubEnvironmentServerAuthorization(client, candidate),
 				onDidChangeAuthorization: Event.any(client.transport.onDidRelayAuthenticationExpire ?? Event.None, this.onDidChangeConnectedClients),
 			}));
-		}
-		if (frame.kind === 'bind') {
-			const server = client.gitHubEnvironmentServer;
-			const revoke = () => this._sendGitHubEnvironmentServerFrame(client, { kind: 'revoke', binding: frame.binding });
-			const check = this._tryCaptureActiveRelayAuthorization(client);
-			if (!check) {
-				revoke();
-				return;
-			}
-			void access.request(client.transport, frame.binding, () => {
-				if (client.disposables.isDisposed || this._getActiveClient(client.clientId) !== client) {
-					throw new CancellationError();
-				}
-				check();
-			}).then(approved => {
-				if (!client.disposables.isDisposed) {
-					if (approved) {
-						server.receive(frame);
-					} else {
-						revoke();
-					}
-				}
-			}).catch(() => this._logService.warn('[ProtocolServer] Editor access request ended before delivery'));
-			return;
-		}
-		if (frame.kind === 'revoke') {
-			access.cancel(client.transport, frame.binding);
-		}
-		client.gitHubEnvironmentServer.receive(frame);
-	}
-
-	private _sendGitHubEnvironmentServerFrame(client: IConnectedClient, frame: GitHubEnvironmentServerFrame): void {
-		if (client.disposables.isDisposed) {
-			throw new Error('The connection is closed');
-		}
-		client.channels.send({ jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: frame });
+			client.gitHubEnvironmentServer.receive(frame);
+		};
+		void bind().catch(() => this._logService.warn('[ProtocolServer] Editor access request ended before delivery'));
 	}
 
 	/** Requires the client's active, authenticated, writable lane of the grant's owner, within its current credential. */
 	private _captureGitHubEnvironmentServerAuthorization(client: IConnectedClient, grant: IGitHubEnvironmentServerGrant): () => void {
+		const checkRelay = this._tryCaptureActiveRelayAuthorization(client);
 		const check = () => {
-			if (client.disposables.isDisposed || this._getActiveClient(client.clientId) !== client
-				|| !this._config.gitHubEnvironmentServer?.owns(client.transport, grant) || !isAuthenticatedMissionControlLane(client.transport, client.clientId, grant.owner)) {
+			if (!checkRelay || !this._config.gitHubEnvironmentServer?.owns(client.transport, grant) || !isAuthenticatedMissionControlLane(client.transport, client.clientId, grant.owner)) {
 				throw new ProtocolError(AhpErrorCodes.PermissionDenied, 'GitHub Environment server access is not authorized on this connection');
 			}
-		};
-		check();
-		const checkRelay = this._captureRelayAuthorization(client);
-		return () => {
-			check();
 			checkRelay();
 		};
+		check();
+		return check;
 	}
 
 	/** The capabilities whose status can change while a client connects, reported as of the response. */

@@ -13,15 +13,14 @@ import { mock, upcastPartial } from '../../../../base/test/common/mock.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
 import { AgentHostClientConnectionKind } from '../../../../platform/agentHost/common/agentHostTelemetry.js';
 import { IAgentHostService, type IAgentConnection } from '../../../../platform/agentHost/common/agentService.js';
-import { cloudSandboxAddress, CloudSandboxAuthenticationRequiredError, CloudSandboxRequestError, ICloudSandboxAgentHostService, ICloudSandboxApiService, type ICloudSandboxConnectOptions, type ICloudSandboxEnvironment, type IMissionControlEnvironment } from '../../../../platform/agentHost/common/cloudSandboxAgentHost.js';
+import { cloudSandboxAddress, CloudSandboxAuthenticationRequiredError, CloudSandboxRequestError, ICloudSandboxAgentHostService, ICloudSandboxApiService } from '../../../../platform/agentHost/common/cloudSandboxAgentHost.js';
 import { GitHubEnvironmentsEnabledSettingId, IMissionControlAvailabilityService, IMissionControlSharingService, type IMissionControlEnvironmentService, type IMissionControlHost } from '../../../../platform/agentHost/common/missionControlEnvironment.js';
-import type { GitHubEnvironmentsHostPolicyState } from '../../../../platform/agentHost/common/missionControlRemoteControlPolicy.js';
-import { IRemoteAgentHostEntry, IRemoteAgentHostService, RemoteAgentHostEntryType, RemoteAgentHostsEnabledSettingId, type IRemoteAgentHostConnectionInfo } from '../../../../platform/agentHost/common/remoteAgentHostService.js';
+import { IRemoteAgentHostEntry, IRemoteAgentHostService, RemoteAgentHostEntryType, RemoteAgentHostsEnabledSettingId } from '../../../../platform/agentHost/common/remoteAgentHostService.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { TestConfigurationService } from '../../../../platform/configuration/test/common/testConfigurationService.js';
 import { TestInstantiationService } from '../../../../platform/instantiation/test/common/instantiationServiceMock.js';
 import { ILogService, NullLogService } from '../../../../platform/log/common/log.js';
-import { InMemoryStorageService, IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
+import { InMemoryStorageService, IStorageService } from '../../../../platform/storage/common/storage.js';
 import { ITelemetryService } from '../../../../platform/telemetry/common/telemetry.js';
 import { NullTelemetryService } from '../../../../platform/telemetry/common/telemetryUtils.js';
 import { MissionControlEnvironmentService } from '../../../contrib/chat/browser/remoteAgentHost/missionControlEnvironmentService.js';
@@ -79,8 +78,8 @@ suite('GitHub environment resolver', () => {
 
 	test('discovers a cold host and retrieves the admitted relay only after connecting', async () => {
 		const { inventory, remote, resolve } = fixture();
-		const client = await resolve();
-		assert.strictEqual(client, remote.client);
+		const { connection } = await resolve();
+		assert.strictEqual(connection, remote.client);
 		assert.deepStrictEqual(inventory.calls, ['initialize', 'refresh', `connect:${host.id}`, `get:${address}`]);
 	});
 
@@ -169,20 +168,15 @@ suite('GitHub environment resolver', () => {
 			const started = new DeferredPromise<void>();
 			const pending = new DeferredPromise<void>();
 			let observedToken: CancellationToken | undefined;
+			const delay = (token: CancellationToken) => {
+				observedToken = token;
+				started.complete();
+				return pending.p;
+			};
 			if (stage === 'refresh') {
-				inventory.refresh = token => {
-					inventory.calls.push('refresh');
-					observedToken = token;
-					started.complete();
-					return pending.p;
-				};
+				inventory.refresh = delay;
 			} else {
-				inventory.connect = (id, token) => {
-					inventory.calls.push(`connect:${id}`);
-					observedToken = token;
-					started.complete();
-					return pending.p;
-				};
+				inventory.connect = (_, token) => delay(token);
 			}
 			const result = resolve(source.token);
 			await started.p;
@@ -202,13 +196,7 @@ suite('GitHub environment resolver', () => {
 
 		for (const stage of ['initialize', 'refresh', 'connect'] as const) {
 			const { inventory, resolve } = fixture();
-			if (stage === 'initialize') {
-				inventory.initialize = async () => { throw new CancellationError(); };
-			} else if (stage === 'refresh') {
-				inventory.refresh = async () => { throw new CancellationError(); };
-			} else {
-				inventory.connect = async () => { throw new CancellationError(); };
-			}
+			inventory[stage] = async () => { throw new CancellationError(); };
 			await assert.rejects(resolve(), /still shared/);
 			assert.strictEqual(inventory.calls.includes(`get:${address}`), false);
 		}
@@ -218,117 +206,69 @@ suite('GitHub environment resolver', () => {
 		const firstAccount = JSON.stringify(['github', 'first']);
 		const secondAccount = JSON.stringify(['github', 'second']);
 
-		function coldFixture() {
+		function coldFixture(storage = store.add(new InMemoryStorageService())) {
 			const instantiation = store.add(new TestInstantiationService());
-			const storage = store.add(new InMemoryStorageService());
 			const configuration = new TestConfigurationService({ [RemoteAgentHostsEnabledSettingId]: true, [GitHubEnvironmentsEnabledSettingId]: true });
 			store.add(configuration.onDidChangeConfigurationEmitter);
 			const accountChanged = store.add(new Emitter<string | undefined>());
-			let listed = false;
-			let connected = false;
-			let retrieved = false;
+			const calls: string[] = [];
 			let account: string | undefined = firstAccount;
-			let getAccountKey: () => Promise<string | undefined> = async () => account;
-			let listEnvironments: (token: CancellationToken) => Promise<readonly IMissionControlEnvironment[]> = async () => [host];
-			let onConnect: ((options: ICloudSandboxConnectOptions, token: CancellationToken) => Promise<void>) | undefined;
-
 			const client = upcastPartial<IAgentConnection>({ clientConnectionKind: AgentHostClientConnectionKind.MissionControl });
 			let stagedEntry: IRemoteAgentHostEntry | undefined;
-			let stagedClient: IAgentConnection | undefined;
-			const remote = new class extends mock<IRemoteAgentHostService>() {
-				override readonly connections: readonly IRemoteAgentHostConnectionInfo[] = [];
-				override getEntryByAddress(key: string) { return key === address ? stagedEntry : undefined; }
-				override getConnection(key: string) {
-					retrieved = true;
-					return key === address ? stagedClient : undefined;
+			const remote = instantiation.stub(IRemoteAgentHostService, {
+				connections: [],
+				getEntryByAddress: key => key === address ? stagedEntry : undefined,
+				getConnection(key) {
+					calls.push('get');
+					return stagedEntry && key === address ? client : undefined;
 				}
-			}();
-
-			instantiation.stub(IMissionControlAvailabilityService, { hostPolicy: constObservable<GitHubEnvironmentsHostPolicyState | undefined>(undefined) });
-			instantiation.stub(IMissionControlSharingService, new class extends mock<IMissionControlSharingService>() {
-				override readonly state = constObservable<'disabled' | 'connecting' | 'enabled'>('disabled');
-			}());
+			});
+			instantiation.stub(IMissionControlAvailabilityService, { hostPolicy: constObservable(undefined) });
+			instantiation.stub(IMissionControlSharingService, { state: constObservable('disabled' as const) });
 			instantiation.stub(IStorageService, storage);
 			instantiation.stub(IConfigurationService, configuration);
-			instantiation.stub(IChatEntitlementService, new class extends mock<IChatEntitlementService>() {
-				override readonly onDidChangeSentiment = Event.None;
-				override get sentiment() { return { hidden: false }; }
-			}());
+			instantiation.stub(IChatEntitlementService, { onDidChangeSentiment: Event.None, sentiment: { hidden: false } });
 			instantiation.stub(ILogService, store.add(new NullLogService()));
 			instantiation.stub(IAuthenticationService, { onDidChangeSessions: Event.None });
 			instantiation.stub(ITelemetryService, NullTelemetryService);
-			instantiation.stub(IRemoteAgentHostService, remote);
-			instantiation.stub(IAgentHostService, new class extends mock<IAgentHostService>() {
-				override async getMissionControlEnvironmentId() { return 'own'; }
-			}());
-			instantiation.stub(ICloudSandboxApiService, new class extends mock<ICloudSandboxApiService>() {
-				override readonly onDidChangeAccount = accountChanged.event;
-				override getAccountKey() { return getAccountKey(); }
-				override listEnvironments(token: CancellationToken) {
-					listed = true;
-					return listEnvironments(token);
-				}
-				override async getEnvironment(id: string): Promise<ICloudSandboxEnvironment> { return { id, status: 'online' }; }
-			}());
-			instantiation.stub(ICloudSandboxAgentHostService, new class extends mock<ICloudSandboxAgentHostService>() {
-				override async connect(options: ICloudSandboxConnectOptions, token: CancellationToken) {
-					connected = true;
-					if (onConnect) {
-						await onConnect(options, token);
-					}
+			const local = instantiation.stub(IAgentHostService, { getMissionControlEnvironmentId: async () => 'own' });
+			const api = instantiation.stub(ICloudSandboxApiService, {
+				onDidChangeAccount: accountChanged.event,
+				getAccountKey: async () => account,
+				listEnvironments: async () => { calls.push('list'); return [host]; },
+				getEnvironment: async id => ({ id, status: 'online' }),
+			});
+			const connections = instantiation.stub(ICloudSandboxAgentHostService, {
+				async connect(options) {
+					calls.push('connect');
 					stagedEntry = {
 						name: options.name,
 						connection: { type: RemoteAgentHostEntryType.CloudSandbox, address, environmentId: options.environmentId, environmentKind: options.environmentKind },
 					};
-					stagedClient = client;
 					return address;
-				}
-				override async disconnect(id: string) {
-					if (id === host.id) {
-						stagedEntry = undefined;
-						stagedClient = undefined;
-					}
-				}
-			}());
+				},
+				async disconnect() { stagedEntry = undefined; }
+			});
 
 			const environments = store.add(instantiation.createInstance(MissionControlEnvironmentService));
 			return {
-				environments, storage, client,
-				get listed() { return listed; },
-				get connected() { return connected; },
-				get retrieved() { return retrieved; },
-				setGetAccountKey: (fn: () => Promise<string | undefined>) => { getAccountKey = fn; },
-				setListEnvironments: (fn: (token: CancellationToken) => Promise<readonly IMissionControlEnvironment[]>) => { listEnvironments = fn; },
-				setOnConnect: (fn: ((options: ICloudSandboxConnectOptions, token: CancellationToken) => Promise<void>) | undefined) => { onConnect = fn; },
+				environments, client, api, local, connections, calls,
 				changeAccount: (next: string | undefined) => { account = next; accountChanged.fire(next); },
 				resolve: (token = CancellationToken.None) => resolveGitHubEnvironmentConnection(host.id, environments, remote, token),
 			};
 		}
 
 		test('admits a cold environment without prior workspace startup and rejects cached-only metadata on discovery failure', async () => {
-			const cached = coldFixture();
-			cached.storage.store(
-				`missionControl.userLocalHosts.v1.${encodeURIComponent(firstAccount)}.${host.id}.metadata`,
-				JSON.stringify(host), StorageScope.PROFILE, StorageTarget.MACHINE,
-			);
-			cached.setListEnvironments(async () => { throw new CloudSandboxRequestError(403, 'denied'); });
+			const storage = store.add(new InMemoryStorageService());
+			await coldFixture(storage).environments.refresh(CancellationToken.None);
+			const cached = coldFixture(storage);
+			cached.api.listEnvironments = async () => { throw new CloudSandboxRequestError(403, 'denied'); };
 			await assert.rejects(cached.resolve(), /still shared/);
 
-			const fresh = coldFixture();
-			fresh.storage.store(
-				`missionControl.userLocalHosts.v1.${encodeURIComponent(firstAccount)}.${host.id}.metadata`,
-				JSON.stringify(host), StorageScope.PROFILE, StorageTarget.MACHINE,
-			);
+			const fresh = coldFixture(storage);
 			const admitted = await fresh.resolve();
-			assert.deepStrictEqual({
-				admitted: admitted === fresh.client,
-				cached: { listed: cached.listed, connected: cached.connected, retrieved: cached.retrieved },
-				fresh: { listed: fresh.listed, connected: fresh.connected, discovered: fresh.environments.discoveredOnlineHostIds.get().has(host.id) },
-			}, {
-				admitted: true,
-				cached: { listed: true, connected: false, retrieved: false },
-				fresh: { listed: true, connected: true, discovered: true },
-			});
+			assert.deepStrictEqual({ admitted: admitted.connection === fresh.client, cached: cached.calls, fresh: fresh.calls },
+				{ admitted: true, cached: [], fresh: ['list', 'connect', 'get'] });
 		});
 
 		test('the first provider registration can finish cold admission, but not under a different account', async () => {
@@ -336,19 +276,19 @@ suite('GitHub environment resolver', () => {
 				const context = coldFixture();
 				const started = new DeferredPromise<void>();
 				const lookup = new DeferredPromise<string | undefined>();
-				context.setGetAccountKey(() => {
+				context.api.getAccountKey = () => {
 					started.complete();
 					return lookup.p;
-				});
+				};
 				const resolution = context.resolve();
 				await started.p;
 				context.changeAccount(announced);
 				await lookup.complete(firstAccount);
 				if (announced === firstAccount) {
-					assert.strictEqual(await resolution, context.client);
+					assert.strictEqual((await resolution).connection, context.client);
 				} else {
 					await assert.rejects(resolution, /still shared/);
-					assert.strictEqual(context.connected, false);
+					assert.deepStrictEqual(context.calls, []);
 				}
 			}
 		});
@@ -357,10 +297,10 @@ suite('GitHub environment resolver', () => {
 			const context = coldFixture();
 			const lookupStarted = new DeferredPromise<void>();
 			const delayedProvider = new DeferredPromise<string | undefined>();
-			context.setGetAccountKey(() => {
+			context.api.getAccountKey = () => {
 				lookupStarted.complete();
 				return delayedProvider.p;
-			});
+			};
 			const source = store.add(new CancellationTokenSource());
 
 			const result = context.resolve(source.token);
@@ -370,59 +310,39 @@ suite('GitHub environment resolver', () => {
 			await delayedProvider.complete(firstAccount);
 			await timeout(0);
 
-			assert.deepStrictEqual({ listed: context.listed, connected: context.connected, retrieved: context.retrieved }, { listed: false, connected: false, retrieved: false });
+			assert.deepStrictEqual(context.calls, []);
 		});
 
-		for (const stage of ['refresh', 'connect'] as const) {
+		for (const stage of ['own ID lookup', 'refresh', 'connect'] as const) {
 			test(`fails closed on an account transition during cold ${stage}`, async () => {
 				const context = coldFixture();
 				const started = new DeferredPromise<void>();
 				const inFlight = new DeferredPromise<void>();
-				const backgroundListed = new DeferredPromise<void>();
-				let refreshCalls = 0;
-
-				if (stage === 'refresh') {
-					context.setListEnvironments(async () => {
-						if (++refreshCalls === 1) {
-							started.complete();
-							await inFlight.p;
-							return [host];
-						}
-						backgroundListed.complete();
-						return [];
-					});
+				const delay = () => {
+					started.complete();
+					return inFlight.p;
+				};
+				if (stage === 'own ID lookup') {
+					context.local.getMissionControlEnvironmentId = async () => { await delay(); return 'own'; };
+				} else if (stage === 'refresh') {
+					context.api.listEnvironments = async () => { await delay(); return [host]; };
 				} else {
-					context.setListEnvironments(async () => {
-						if (++refreshCalls === 1) {
-							return [host];
-						}
-						backgroundListed.complete();
-						return [];
-					});
-					context.setOnConnect(async () => {
-						started.complete();
-						await inFlight.p;
-					});
+					context.connections.connect = async () => { await delay(); return address; };
 				}
 
-				const resolution = context.resolve();
-				const rejected = assert.rejects(resolution, /still shared/);
+				const rejected = assert.rejects(context.resolve(), /still shared/);
 				await started.p;
+				context.api.listEnvironments = async () => [{ ...host, id: 'second-host' }];
 				context.changeAccount(secondAccount);
 				await inFlight.complete();
 				await rejected;
-				await backgroundListed.p;
 				await timeout(0);
 
 				assert.deepStrictEqual({
 					account: context.environments.accountKey,
-					retrieved: context.retrieved,
-					connected: context.connected,
-				}, {
-					account: secondAccount,
-					retrieved: false,
-					connected: stage === 'connect',
-				});
+					discovered: [...context.environments.discoveredOnlineHostIds.get()],
+					retrieved: context.calls.includes('get'),
+				}, { account: secondAccount, discovered: ['second-host'], retrieved: false });
 			});
 		}
 	});

@@ -5,7 +5,8 @@
 
 import { CancellationTokenSource } from '../../../../base/common/cancellation.js';
 import { isCancellationError } from '../../../../base/common/errors.js';
-import { Disposable } from '../../../../base/common/lifecycle.js';
+import { Disposable, DisposableStore } from '../../../../base/common/lifecycle.js';
+import { isDefined } from '../../../../base/common/types.js';
 import { localize, localize2 } from '../../../../nls.js';
 import { Categories } from '../../../../platform/action/common/actionCommonCategories.js';
 import { Action2, registerAction2 } from '../../../../platform/actions/common/actions.js';
@@ -37,54 +38,38 @@ const PRECONDITION = ContextKeyExpr.and(
 	GitHubEnvironmentsAvailableContext,
 );
 
-interface IRelayTarget {
+interface IRelayTarget extends IQuickPickItem {
 	readonly address: string;
 	readonly environmentId: string;
 	readonly clientId: string;
-	readonly label: string;
 	readonly connection: IAgentConnection;
 }
 
-interface IRelayTargetPick extends IQuickPickItem {
-	readonly target: IRelayTarget;
-}
-
-/**
- * The user's own GitHub environments that this window is already connected to over an active Mission Control relay.
- * Never includes the local agent host, direct, tunnel, sandbox or passive relay connections, and never connects.
- */
-function getRelayTargets(remoteAgentHostService: IRemoteAgentHostService, inventory: IMissionControlEnvironmentService): IRelayTarget[] {
-	const targets: IRelayTarget[] = [];
+/** Index existing writable relays by the name the user can confirm. Duplicate names stay ambiguous. */
+function getRelayTargets(remote: IRemoteAgentHostService, inventory: IMissionControlEnvironmentService) {
+	const targets = new Map<string, IRelayTarget | undefined>();
 	const online = inventory.discoveredOnlineHostIds.get();
 	const own = inventory.ownEnvironmentId.get();
-	for (const info of remoteAgentHostService.connections) {
-		const entry = remoteAgentHostService.getEntryByAddress(info.address)?.connection;
-		if (!RemoteAgentHostConnectionStatus.isConnected(info.status) || entry?.type !== RemoteAgentHostEntryType.CloudSandbox
+	for (const { address, name: rawName, clientId, status } of remote.connections) {
+		const entry = remote.getEntryByAddress(address)?.connection;
+		if (!RemoteAgentHostConnectionStatus.isConnected(status) || entry?.type !== RemoteAgentHostEntryType.CloudSandbox
 			|| entry.environmentKind !== 'user-local' || entry.environmentId === own || !online.has(entry.environmentId)) {
 			continue;
 		}
-		const connection = remoteAgentHostService.getConnection(info.address);
+		const connection = remote.getConnection(address);
 		const initializeResult = connection?.initializeResult.get();
 		if (!connection?.testGitHubEnvironmentRelay || connection.clientConnectionKind !== AgentHostClientConnectionKind.MissionControl
-			|| connection.clientId !== info.clientId || !initializeResult || isPassiveRelayConnection(initializeResult)) {
+			|| connection.clientId !== clientId || connection.connectionAvailable?.get() === false || !initializeResult || isPassiveRelayConnection(initializeResult)) {
 			continue;
 		}
-		// The name falls back to the address, which identifies the environment.
-		const name = info.name.trim();
-		const label = name && name !== info.address ? name : localize('gitHubEnvironmentRelayTest.unnamed', "Unnamed GitHub Environment");
-		targets.push({ address: info.address, environmentId: entry.environmentId, clientId: connection.clientId, label, connection });
+		const name = rawName.trim();
+		const label = name && name !== address ? name : localize('gitHubEnvironmentRelayTest.unnamed', "Unnamed GitHub Environment");
+		targets.set(label, targets.has(label) ? undefined : { label, address, environmentId: entry.environmentId, clientId, connection });
 	}
 	return targets;
 }
 
-function isSameTarget(a: IRelayTarget, b: IRelayTarget): boolean {
-	return a.address === b.address && a.environmentId === b.environmentId && a.clientId === b.clientId && a.connection === b.connection;
-}
-
-/**
- * Developer diagnostic: sends one test message over the relay of a GitHub environment the user picks and confirms, and
- * reports whether a matching reply arrived. Nothing is retried, shared or persisted, and editor access is never requested.
- */
+/** Sends one confirmed diagnostic notification without requesting editor access. */
 export class TestGitHubEnvironmentRelayAction extends Action2 {
 
 	constructor() {
@@ -98,8 +83,8 @@ export class TestGitHubEnvironmentRelayAction extends Action2 {
 	}
 
 	async run(accessor: ServicesAccessor): Promise<GitHubEnvironmentRelayTestOutcome> {
-		const remoteAgentHostService = accessor.get(IRemoteAgentHostService);
-		const environmentService = accessor.get(IMissionControlEnvironmentService);
+		const remote = accessor.get(IRemoteAgentHostService);
+		const inventory = accessor.get(IMissionControlEnvironmentService);
 		const contextKeyService = accessor.get(IContextKeyService);
 		const quickInputService = accessor.get(IQuickInputService);
 		const dialogService = accessor.get(IDialogService);
@@ -107,76 +92,92 @@ export class TestGitHubEnvironmentRelayAction extends Action2 {
 		const notificationService = accessor.get(INotificationService);
 		const logService = accessor.get(ILogService);
 
-		const isEnabled = () => contextKeyService.contextMatchesRules(PRECONDITION) && environmentService.enabled;
+		const isEnabled = () => contextKeyService.contextMatchesRules(PRECONDITION) && inventory.enabled;
 		if (!isEnabled()) {
 			notificationService.info(localize('gitHubEnvironmentRelayTest.unavailable', "Testing the GitHub environment relay requires AI features, remote agent hosts and GitHub Environments."));
 			return 'unavailable';
 		}
-		const account = environmentService.accountKey;
-		const targets = account ? getRelayTargets(remoteAgentHostService, environmentService) : [];
-		if (!targets.length) {
+		const account = inventory.accountKey;
+		const targets = account && getRelayTargets(remote, inventory);
+		if (!targets || !targets.size) {
 			notificationService.info(localize('gitHubEnvironmentRelayTest.noTargets', "Connect to one of your GitHub environments first. The relay test only uses an existing connection."));
 			return 'unavailable';
 		}
-
-		const picked = await quickInputService.pick<IRelayTargetPick>(targets.map(target => ({ label: target.label, target })), {
-			placeHolder: localize('gitHubEnvironmentRelayTest.pick', "Select a connected GitHub environment to test its relay"),
-		});
-		if (!picked) {
-			return 'canceled';
-		}
-		const { target } = picked;
-		const { confirmed } = await dialogService.confirm({
-			message: localize('gitHubEnvironmentRelayTest.confirm', "Test the Relay to '{0}'?", target.label),
-			detail: localize('gitHubEnvironmentRelayTest.confirmDetail', "Sends one test message over the existing connection and waits up to 10 seconds for its reply. Nothing is retried, shared or changed, and editor access is not requested."),
-			primaryButton: localize({ key: 'gitHubEnvironmentRelayTest.test', comment: ['&& denotes a mnemonic'] }, "&&Test"),
-		});
-		if (!confirmed) {
-			return 'canceled';
-		}
-
-		const isCurrent = () => {
-			if (!isEnabled() || account !== environmentService.accountKey) {
-				return false;
-			}
-			const current = getRelayTargets(remoteAgentHostService, environmentService).filter(candidate => candidate.label === target.label);
-			return current.length === 1 && isSameTarget(current[0], target);
-		};
-		if (!isCurrent()) {
-			notificationService.warn(localize('gitHubEnvironmentRelayTest.stale', "The relay test didn't run: '{0}' is no longer connected, changed, or can't be told apart from another GitHub environment.", target.label));
+		const choices = [...targets.values()].filter(isDefined);
+		if (!choices.length) {
+			notificationService.warn(localize('gitHubEnvironmentRelayTest.ambiguous', "The connected GitHub environments have duplicate names. Give them distinct names and try again."));
 			return 'failed';
 		}
 
-		const { connection } = target;
-		const cts = new CancellationTokenSource();
+		const store = new DisposableStore();
 		try {
-			await progressService.withProgress({
-				location: ProgressLocation.Notification,
-				title: localize('gitHubEnvironmentRelayTest.progress', "Testing the relay to '{0}'...", target.label),
-				cancellable: true,
-			}, async () => {
-				if (!connection.testGitHubEnvironmentRelay) {
-					throw new Error('The connection does not support the relay test.');
+			// A soft reconnect replaces the transport without replacing the client or its ID.
+			store.add(remote.onDidChangeConnections(() => {
+				for (const choice of choices) {
+					if (remote.getConnection(choice.address) !== choice.connection) {
+						targets.delete(choice.label);
+					}
 				}
-				await connection.testGitHubEnvironmentRelay(cts.token);
-			}, () => cts.cancel());
-		} catch (error) {
-			if (cts.token.isCancellationRequested && isCancellationError(error)) {
+			}));
+			const target = await quickInputService.pick<IRelayTarget>(choices, {
+				placeHolder: localize('gitHubEnvironmentRelayTest.pick', "Select a connected GitHub environment to test its relay"),
+			});
+			if (!target) {
 				return 'canceled';
 			}
-			// Errors may name the environment or its connection, so neither the log nor the notification includes them.
-			logService.warn('[GitHubEnvironmentRelayTest] The relay test failed.');
-			notificationService.warn(localize('gitHubEnvironmentRelayTest.failed', "The relay test to '{0}' failed: no matching reply arrived.", target.label));
-			return 'failed';
+			const { label, connection } = target;
+			const isCurrent = () => {
+				if (!targets.has(label) || !isEnabled() || account !== inventory.accountKey) {
+					return false;
+				}
+				const current = getRelayTargets(remote, inventory).get(label);
+				return current?.connection === connection && current.address === target.address
+					&& current.clientId === target.clientId && current.environmentId === target.environmentId;
+			};
+			const changed = () => {
+				notificationService.warn(localize('gitHubEnvironmentRelayTest.changed', "The GitHub account or connection changed, or the environment name is ambiguous. Select the environment again."));
+				return 'failed' as const;
+			};
+			if (!isCurrent()) {
+				return changed();
+			}
+			const { confirmed } = await dialogService.confirm({
+				message: localize('gitHubEnvironmentRelayTest.confirm', "Test the Relay to '{0}'?", label),
+				detail: localize('gitHubEnvironmentRelayTest.confirmDetail', "Sends one test message over the existing connection and waits up to 10 seconds for its reply. Nothing is retried, shared or changed, and editor access is not requested."),
+				primaryButton: localize({ key: 'gitHubEnvironmentRelayTest.test', comment: ['&& denotes a mnemonic'] }, "&&Test"),
+			});
+			if (!confirmed) {
+				return 'canceled';
+			}
+			const cts = store.add(new CancellationTokenSource());
+			return await progressService.withProgress<GitHubEnvironmentRelayTestOutcome>({
+				location: ProgressLocation.Notification,
+				title: localize('gitHubEnvironmentRelayTest.progress', "Testing the relay to '{0}'...", label),
+				cancellable: true,
+			}, async () => {
+				if (!isCurrent() || !connection.testGitHubEnvironmentRelay) {
+					return changed();
+				}
+				// Keep connection errors out of the progress service's asynchronous cleanup and logs.
+				try {
+					await connection.testGitHubEnvironmentRelay(cts.token);
+				} catch (error) {
+					if (cts.token.isCancellationRequested && isCancellationError(error)) {
+						return 'canceled';
+					}
+					logService.warn('[GitHubEnvironmentRelayTest] The relay test failed.');
+					notificationService.warn(localize('gitHubEnvironmentRelayTest.failed', "The relay test to '{0}' failed: no matching reply arrived.", label));
+					return 'failed';
+				}
+				if (!isCurrent()) {
+					return changed();
+				}
+				notificationService.info(localize('gitHubEnvironmentRelayTest.passed', "The relay test to '{0}' passed: a matching reply arrived.", label));
+				return 'passed';
+			}, () => cts.cancel());
 		} finally {
-			cts.dispose();
+			store.dispose();
 		}
-		if (!isCurrent()) {
-			notificationService.warn(localize('gitHubEnvironmentRelayTest.changed', "The GitHub account or connection changed during the relay test. Select the environment again."));
-			return 'failed';
-		}
-		notificationService.info(localize('gitHubEnvironmentRelayTest.passed', "The relay test to '{0}' passed: a matching reply arrived.", target.label));
-		return 'passed';
 	}
 }
 
@@ -185,13 +186,10 @@ export class GitHubEnvironmentRelayTestContribution extends Disposable implement
 
 	static readonly ID = 'workbench.contrib.gitHubEnvironmentRelayTest';
 
-	constructor(
-		@IWorkbenchEnvironmentService environmentService: IWorkbenchEnvironmentService,
-	) {
+	constructor(@IWorkbenchEnvironmentService environmentService: IWorkbenchEnvironmentService) {
 		super();
-		if (environmentService.isBuilt !== false || environmentService.remoteAuthority) {
-			return;
+		if (environmentService.isBuilt === false && !environmentService.remoteAuthority) {
+			this._register(registerAction2(TestGitHubEnvironmentRelayAction));
 		}
-		this._register(registerAction2(TestGitHubEnvironmentRelayAction));
 	}
 }

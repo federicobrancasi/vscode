@@ -30,8 +30,6 @@ import { IAgentHostProviderService } from '../../node/agentHostProviderService.j
 import { IAgentHostProxyResolver } from '../../node/agentHostProxyResolver.js';
 import { AgentHostStateManager, IAgentHostStateManager, creationTimeChatStorageResource } from '../../node/agentHostStateManager.js';
 import { MissionControlEnvironment, type IMissionControlEnvironmentHost, type IMissionControlRelayDiagnostic } from '../../node/missionControl/missionControlEnvironment.js';
-import type { IMissionControlEditorRegistration, MissionControlEditorAccess } from '../../node/missionControl/missionControlEditorAccess.js';
-import { observableValue, type IObservable } from '../../../../base/common/observable.js';
 import { formatMissionControlEnvironmentName, getMissionControlEnvironmentName, MissionControlHost, type MissionControlOperationClassification, type MissionControlPublishSummaryClassification } from '../../node/missionControl/missionControlHost.js';
 import { MissionControlProtocolServer } from '../../node/missionControl/missionControlProtocolServer.js';
 import { MissionControlProjects } from '../../node/missionControl/missionControlProjects.js';
@@ -101,7 +99,7 @@ suite('Mission Control host integration', () => {
 		assert.strictEqual(formatMissionControlEnvironmentName(product, 'build.local'), 'build.local (VS Code Insiders)');
 	});
 
-	type RelayOptions = Pick<ConstructorParameters<typeof MissionControlHost>[0], 'createEditorAccess' | 'enableGitHubEnvironmentRelayTest'>;
+	type RelayOptions = Pick<ConstructorParameters<typeof MissionControlHost>[0], 'enableGitHubEnvironmentRelayTest'>;
 
 	function createHost(instantiation = store.add(new TestInstantiationService()), stateManager?: AgentHostStateManager, providers?: IAgentHostProviderService, agentService?: IAgentService, quality: IProductService['quality'] = 'stable', sessionDataService?: ISessionDataService, copilotApiService?: ICopilotApiService, relayOptions: RelayOptions = {}) {
 		const counts = { requests: 0, handlers: 0 };
@@ -189,16 +187,14 @@ suite('Mission Control host integration', () => {
 		return { host, counts, events, rootValues, rootConfigChanged, authentication, credentialValidations, completions };
 	}
 
-	function stubEnvironment(instantiation: TestInstantiationService, approvedRegistration: IObservable<IMissionControlEditorRegistration | undefined>, isLocalTestRegistration = false) {
+	function stubEnvironment(instantiation: TestInstantiationService, isLocalTestRegistration = false) {
 		const creations = sinon.spy(instantiation, 'createInstance');
 		store.add(toDisposable(() => creations.restore()));
 		instantiation.stubInstance(ProtocolServerHandler, new class extends mock<ProtocolServerHandler>() { override dispose(): void { } }());
 		instantiation.stubInstance(MissionControlEnvironment, new class extends mock<MissionControlEnvironment>() {
-			override readonly approvedRegistration = approvedRegistration;
+			override getApprovedRelayOwner() { return '123'; }
 			override readonly onDidWithdrawForPolicy = Event.None;
-			override get isLocalTestRegistration() { return isLocalTestRegistration; }
 			override get isEnabled() { return !isLocalTestRegistration; }
-			override get environmentId() { return 'environment-id'; }
 			override dispose(): void { }
 		}());
 		return () => {
@@ -207,9 +203,8 @@ suite('Mission Control host integration', () => {
 				override readonly rootMeta = isLocalTestRegistration ? undefined : {};
 				override get isClosed() { return false; }
 			}();
-			const listener = store.add(environment.attach(relay, [], () => [], () => []));
-			const config = creations.getCalls().findLast(call => call.args[0] === ProtocolServerHandler)!.args[4] as IProtocolServerConfig;
-			return { listener, config };
+			store.add(environment.attach(relay, [], () => [], () => []));
+			return creations.getCalls().findLast(call => call.args[0] === ProtocolServerHandler)!.args[4] as IProtocolServerConfig;
 		};
 	}
 
@@ -814,27 +809,20 @@ suite('Mission Control host integration', () => {
 		}, { hostManagement: true, diagnosticLogs: undefined, modelProviders: ['copilotcli'], completionTriggerCharacters: ['/', '@'], terminalCommandPrefix: '!', ahpLogDirectory: 'file:///mission-control-test-logs/ahp', sessionConfig: true, sessionList: true, externalVisible: false, adoptedVisible: true, internalVisible: true });
 	});
 
-	for (const localTest of [false, true]) {
-		test(`offers editor access ${localTest ? 'on the relay of a local test registration' : 'on no live relay'}`, () => {
+	for (const [optIn, localTest] of [[false, false], [true, true]] as const) {
+		test(`withholds the relay diagnostic ${optIn ? 'on a local registration' : 'without opt-in'}`, () => {
 			const instantiation = store.add(new TestInstantiationService());
-			const attach = stubEnvironment(instantiation, observableValue('approvedRegistration', { owner: '123', environmentId: 'environment-id' }), localTest);
-			const editorAccess = new class extends mock<MissionControlEditorAccess>() { override dispose() { } }();
-			createHost(instantiation, undefined, undefined, undefined, 'stable', undefined, undefined, {
-				createEditorAccess: () => editorAccess,
-				enableGitHubEnvironmentRelayTest: true,
-			});
-			const { config } = attach();
-			assert.strictEqual(config.gitHubEnvironmentServer, localTest ? editorAccess : undefined);
-			assert.strictEqual(!!config.gitHubEnvironmentRelayTestOwner, !localTest);
+			const attach = stubEnvironment(instantiation, localTest);
+			createHost(instantiation, undefined, undefined, undefined, 'stable', undefined, undefined, { enableGitHubEnvironmentRelayTest: optIn });
+			assert.strictEqual(attach().gitHubEnvironmentRelayTestOwner, undefined);
 		});
 	}
 
-	async function registrationFixture(enableGitHubEnvironmentRelayTest = false) {
+	test('an opted-in relay diagnostic follows the current credential and host policy', async () => {
 		const refreshed = store.add(new Emitter<{ readonly githubToken: string; readonly context: undefined }>());
 		const remoteControl = { mode: 'enabled' };
 		const instantiation = store.add(new TestInstantiationService());
-		const approved = observableValue<IMissionControlEditorRegistration | undefined>('approvedRegistration', undefined);
-		const attach = stubEnvironment(instantiation, approved);
+		const attach = stubEnvironment(instantiation);
 		const copilotProvider = new class extends mock<IAgent>() {
 			override getProtectedResources() {
 				return [{ resource: 'https://api.github.com', scopes_supported: ['read:user'] }];
@@ -852,77 +840,21 @@ suite('Mission Control host integration', () => {
 		const copilotApi = new class extends mock<ICopilotApiService>() {
 			override readonly onDidRefreshCopilotUser = refreshed.event;
 		}();
-		const { host, authentication, rootValues } = createHost(instantiation, undefined, providers, undefined, 'stable', undefined, copilotApi, { enableGitHubEnvironmentRelayTest });
-		await authentication.authenticate({ resource: 'https://api.github.com', token: 'gho_a', scopes: ['read:user'] }, [copilotProvider]);
-		await host.refreshAdvertisedPolicy();
-		return { attach, approved, host, refreshed, remoteControl, rootValues };
-	}
-
-	test('does not offer the relay diagnostic by default even with an eligible registration', async () => {
-		const { attach, approved } = await registrationFixture();
-		approved.set({ owner: '123', environmentId: 'environment-id' }, undefined);
-		assert.strictEqual(attach().config.gitHubEnvironmentRelayTestOwner, undefined);
-	});
-
-	test('binds the opted-in relay diagnostic to one listener and its currently eligible registration', async () => {
-		const { attach, approved, host, refreshed } = await registrationFixture(true);
-		const { config, listener } = attach();
-		const owner = config.gitHubEnvironmentRelayTestOwner;
+		const { host, authentication } = createHost(instantiation, undefined, providers, undefined, 'stable', undefined, copilotApi, { enableGitHubEnvironmentRelayTest: true });
+		const owner = attach().gitHubEnvironmentRelayTestOwner;
 		assert.ok(owner);
 		const beforeApproval = owner();
-		const registration = { owner: '123', environmentId: 'environment-id' };
-		approved.set(registration, undefined);
+		await authentication.authenticate({ resource: 'https://api.github.com', token: 'gho_a', scopes: ['read:user'] }, [copilotProvider]);
+		await host.refreshAdvertisedPolicy();
 		const afterApproval = owner();
 		refreshed.fire({ githubToken: 'gho_a', context: undefined });
 		const invalidated = owner();
 		await host.refreshAdvertisedPolicy();
 		const recovered = owner();
-		approved.set(undefined, undefined);
-		const withdrawn = owner();
-		approved.set({ ...registration }, undefined);
-		const replaced = owner();
-		listener.dispose();
-		const replacement = attach().config.gitHubEnvironmentRelayTestOwner?.();
-		approved.set(registration, undefined);
-		assert.deepStrictEqual({ beforeApproval, afterApproval, invalidated, recovered, withdrawn, replaced, replacement, disposed: owner() }, {
-			beforeApproval: undefined, afterApproval: '123', invalidated: undefined, recovered: '123',
-			withdrawn: undefined, replaced: undefined, replacement: '123', disposed: undefined,
-		});
-	});
-
-	test('reports the editor registration only while the environment approves it and the host policy allows it, keeping its identity', async () => {
-		const { approved, host, refreshed, remoteControl, rootValues } = await registrationFixture();
-		const withoutRegistration = host.editorRegistration.get();
-
-		const registration = { owner: '123', environmentId: 'environment-id' };
-		approved.set(registration, undefined);
-		const reported = host.editorRegistration.get();
-		await host.refreshAdvertisedPolicy();
-		const sameAfterPolicyRefresh = host.editorRegistration.get() === registration;
-
-		// Invalidating the current credential clears the status before any lookup.
-		refreshed.fire({ githubToken: 'gho_a', context: undefined });
-		const afterCredentialInvalidation = host.editorRegistration.get();
-		await host.refreshAdvertisedPolicy();
-		const sameAfterRecovery = host.editorRegistration.get() === registration;
-
 		remoteControl.mode = 'disabled';
 		await host.refreshAdvertisedPolicy();
-		const afterDenial = host.editorRegistration.get();
-		remoteControl.mode = 'enabled';
-		await host.refreshAdvertisedPolicy();
-		approved.set(undefined, undefined);
-		const afterWithdrawal = host.editorRegistration.get();
-
-		assert.deepStrictEqual({ withoutRegistration, reported, sameAfterPolicyRefresh, afterCredentialInvalidation, sameAfterRecovery, afterDenial, afterWithdrawal, published: rootValues }, {
-			withoutRegistration: undefined,
-			reported: { owner: '123', environmentId: 'environment-id' },
-			sameAfterPolicyRefresh: true,
-			afterCredentialInvalidation: undefined,
-			sameAfterRecovery: true,
-			afterDenial: undefined,
-			afterWithdrawal: undefined,
-			published: { [GITHUB_ENVIRONMENTS_POLICY_KEY]: { schemaVersion: 1, state: 'allowed' } },
+		assert.deepStrictEqual({ beforeApproval, afterApproval, invalidated, recovered, denied: owner() }, {
+			beforeApproval: undefined, afterApproval: '123', invalidated: undefined, recovered: '123', denied: undefined,
 		});
 	});
 

@@ -7,12 +7,13 @@ import { raceCancellationError } from '../../../base/common/async.js';
 import { decodeHex, encodeHex, VSBuffer } from '../../../base/common/buffer.js';
 import { cancelOnDispose, CancellationToken } from '../../../base/common/cancellation.js';
 import { CancellationError } from '../../../base/common/errors.js';
-import { Disposable, DisposableMap, DisposableStore, MutableDisposable } from '../../../base/common/lifecycle.js';
-import { autorun, type IReader } from '../../../base/common/observable.js';
+import { Disposable, DisposableMap, DisposableStore, MutableDisposable, toDisposable } from '../../../base/common/lifecycle.js';
+import { derived, observableSignalFromEvent, runOnChange } from '../../../base/common/observable.js';
 import { isWeb } from '../../../base/common/platform.js';
 import { localize } from '../../../nls.js';
-import { IGitHubEnvironmentServerStream } from '../../../platform/agentHost/common/agentService.js';
+import { IGitHubEnvironmentServer, IGitHubEnvironmentServerStream } from '../../../platform/agentHost/common/agentService.js';
 import { cloudSandboxAddress } from '../../../platform/agentHost/common/cloudSandboxAgentHost.js';
+import { isGitHubEnvironmentServerToken } from '../../../platform/agentHost/common/gitHubEnvironmentServerProtocol.js';
 import { IMissionControlEnvironmentService } from '../../../platform/agentHost/common/missionControlEnvironment.js';
 import { IRemoteAgentHostService } from '../../../platform/agentHost/common/remoteAgentHostService.js';
 import { IWorkbenchEnvironmentService } from '../../services/environment/common/environmentService.js';
@@ -60,49 +61,46 @@ export class MainThreadGitHubEnvironmentResolver extends Disposable implements M
 			throw new CancellationError();
 		}
 		const generation = ++this._generation;
-		const store = new DisposableStore();
-		this._resolution.value = store;
+		const store = this._resolution.value = new DisposableStore();
 		const lifetime = cancelOnDispose(store);
-		this._open = undefined;
 		const cancelled = store.add(token.onCancellationRequested(() => store.dispose()));
 		try {
-			const connection = await raceCancellationError(resolveGitHubEnvironmentConnection(id, this._environments, this._hosts, lifetime), lifetime);
-			if (store.isDisposed || token.isCancellationRequested) {
+			const { connection, account } = await resolveGitHubEnvironmentConnection(id, this._environments, this._hosts, lifetime);
+			CancellationToken.throwIfCanceled(lifetime);
+
+			// The owner may take time to approve. Losing admission must cancel even a pending request.
+			const address = cloudSandboxAddress(id);
+			const isCurrent = () => this._environments.enabled && this._environments.accountKey === account && this._hosts.getConnection(address) === connection;
+			const changed = observableSignalFromEvent(this, this._hosts.onDidChangeConnections);
+			const admitted = derived(this, reader => {
+				changed.read(reader);
+				return isCurrent() && this._environments.ownEnvironmentId.read(reader) !== id
+					&& this._environments.discoveredOnlineHostIds.read(reader).has(id) && connection.connectionAvailable?.read(reader) !== false;
+			});
+			store.add(runOnChange(admitted, () => store.dispose()));
+			if (!admitted.get()) {
 				throw new CancellationError();
 			}
-			const account = this._environments.accountKey;
+
 			const capability = connection.acquireGitHubEnvironmentServer && await raceCancellationError(connection.acquireGitHubEnvironmentServer(lifetime), lifetime);
 			CancellationToken.throwIfCanceled(lifetime);
+			if (!isCurrent()) {
+				throw new CancellationError();
+			}
 			const server = capability?.get();
 			if (!capability || !server) {
 				throw new Error(localize('ghenv.unsupported', "This GitHub Environment does not offer VS Code Server access."));
 			}
 			const { connectionToken } = server;
-			// Require the ManagedResolvedAuthority token format before granting access to the stream factory.
-			if (typeof connectionToken !== 'string' || !/^[0-9A-Za-z_-]+$/.test(connectionToken)) {
+			if (!isGitHubEnvironmentServerToken(connectionToken)) {
 				throw new Error(localize('ghenv.invalidServerToken', "This GitHub Environment did not provide valid VS Code Server authentication."));
 			}
-			const isCurrent = (reader?: IReader) => this._environments.enabled && this._environments.accountKey === account
-				&& this._environments.ownEnvironmentId.read(reader) !== id && this._hosts.getConnection(cloudSandboxAddress(id)) === connection;
-			store.add(lifetime.onCancellationRequested(() => {
+			store.add(runOnChange(capability, () => store.dispose()));
+			store.add(toDisposable(() => {
 				this._open = undefined;
 				this._streams.clearAndDisposeAll();
 			}));
-			store.add(this._hosts.onDidChangeConnections(() => {
-				if (!isCurrent()) {
-					store.dispose();
-				}
-			}));
-			store.add(autorun(reader => {
-				if (capability.read(reader) !== server || connection.connectionAvailable?.read(reader) === false
-					|| !this._environments.discoveredOnlineHostIds.read(reader).has(id) || !isCurrent(reader)) {
-					store.dispose();
-				}
-			}));
-			if (store.isDisposed) {
-				throw new CancellationError();
-			}
-			this._open = () => raceCancellationError(this._openStream(store, isCurrent, () => server.openStream(lifetime)), lifetime);
+			this._open = () => raceCancellationError(this._openStream(server, lifetime, isCurrent), lifetime);
 			return { resolution: generation, connectionToken };
 		} catch (error) {
 			store.dispose();
@@ -119,12 +117,12 @@ export class MainThreadGitHubEnvironmentResolver extends Disposable implements M
 		return this._open();
 	}
 
-	private async _openStream(store: DisposableStore, isCurrent: () => boolean, open: () => Promise<IGitHubEnvironmentServerStream>): Promise<number> {
-		if (store.isDisposed || !isCurrent()) {
+	private async _openStream(server: IGitHubEnvironmentServer, lifetime: CancellationToken, isCurrent: () => boolean): Promise<number> {
+		if (lifetime.isCancellationRequested || !isCurrent()) {
 			throw new CancellationError();
 		}
-		const stream = await open();
-		if (store.isDisposed || !isCurrent()) {
+		const stream = await server.openStream(lifetime);
+		if (lifetime.isCancellationRequested || !isCurrent()) {
 			stream.dispose();
 			throw new CancellationError();
 		}

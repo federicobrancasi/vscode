@@ -4,14 +4,14 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { disposableLongTimeout } from '../../../base/common/async.js';
-import { CancellationTokenSource, type CancellationToken } from '../../../base/common/cancellation.js';
+import { cancelOnDispose } from '../../../base/common/cancellation.js';
 import { CancellationError, onUnexpectedError } from '../../../base/common/errors.js';
-import type { Event } from '../../../base/common/event.js';
-import { Disposable, DisposableMap, DisposableStore, toDisposable, type IDisposable } from '../../../base/common/lifecycle.js';
-import { autorun, type IObservable } from '../../../base/common/observable.js';
+import { Event } from '../../../base/common/event.js';
+import { Disposable, DisposableMap, DisposableStore } from '../../../base/common/lifecycle.js';
+import type { IObservable } from '../../../base/common/observable.js';
 import type { IGitHubEnvironmentServer, IGitHubEnvironmentServerStream } from '../common/agentService.js';
 import { AgentHostClientConnectionKind } from '../common/agentHostTelemetry.js';
-import { gitHubEnvironmentMaxStreams, gitHubEnvironmentWindowBytes, type GitHubEnvironmentServerFrame, type GitHubEnvironmentStreamFrame } from '../common/gitHubEnvironmentServerProtocol.js';
+import { gitHubEnvironmentMaxStreams, isGitHubEnvironmentServerToken, type GitHubEnvironmentServerFrame, type GitHubEnvironmentStreamFrame } from '../common/gitHubEnvironmentServerProtocol.js';
 import { GitHubEnvironmentStreamPool } from '../common/gitHubEnvironmentServerStream.js';
 import type { IProtocolTransport } from '../common/state/sessionTransport.js';
 
@@ -52,224 +52,125 @@ export function isAuthenticatedMissionControlLane(transport: IProtocolTransport,
 		&& identity?.authenticated === true && !!identity.owner && identity.owner === owner;
 }
 
-/** Whether a grant is unexpired and carries a token that clients accept. */
-export function isUsableGitHubEnvironmentServerGrant(grant: IGitHubEnvironmentServerGrant, now = Date.now()): boolean {
+function isUsableGrant(grant: IGitHubEnvironmentServerGrant): boolean {
 	return typeof grant.owner === 'string' && grant.owner.length > 0
-		&& Number.isSafeInteger(grant.expiresAt) && grant.expiresAt > now
-		&& typeof grant.server?.connectionToken === 'string' && /^[0-9A-Za-z_-]{1,1024}$/.test(grant.server.connectionToken);
+		&& Number.isSafeInteger(grant.expiresAt) && grant.expiresAt > Date.now()
+		&& isGitHubEnvironmentServerToken(grant.server?.connectionToken);
 }
 
-interface IBindingOwner {
-	isCurrent(binding: GitHubEnvironmentServerBinding): boolean;
-	/** Returns `false` when the frame could not be sent. */
-	send(frame: GitHubEnvironmentServerFrame): boolean;
-	revoke(binding: GitHubEnvironmentServerBinding): void;
-}
-
-interface IServedStream extends IDisposable {
-	readonly store: DisposableStore;
-	/** Whether the client was told the stream is ready, after which the stream pool owns its frames. */
-	ready: boolean;
-}
-
-/** One client binding: its streams, each bridged to its own stream to the granted server. */
-class GitHubEnvironmentServerBinding extends Disposable {
-	private readonly _pool: GitHubEnvironmentStreamPool;
-	private readonly _streams: DisposableMap<number, IServedStream>;
-	private _lastStream = 0;
+class Binding extends DisposableStore {
+	readonly pool: GitHubEnvironmentStreamPool;
+	readonly streams: DisposableMap<number, DisposableStore>;
+	lastStream = 0;
 
 	constructor(
 		readonly id: string,
 		readonly grant: IGitHubEnvironmentServerGrant,
-		private readonly _checkLane: () => void,
-		private readonly _owner: IBindingOwner,
+		readonly checkLane: () => void,
+		send: (frame: GitHubEnvironmentStreamFrame) => void,
 	) {
 		super();
-		// Registered before the streams, so revoking the binding aborts them without a reset for each.
-		this._pool = this._register(new GitHubEnvironmentStreamPool(frame => {
-			this.authorize();
-			if (!this._owner.send({ ...frame, binding: this.id })) {
-				throw new Error('Could not send a GitHub Environment server frame');
-			}
-		}, gitHubEnvironmentWindowBytes));
-		this._streams = this._register(new DisposableMap<number, IServedStream>());
-		this._register(disposableLongTimeout(() => this._owner.revoke(this), grant.expiresAt - Date.now()));
-	}
-
-	/** Throws unless this binding may still use its grant on its connection. */
-	authorize(): void {
-		if (this._store.isDisposed || !this._owner.isCurrent(this) || Date.now() >= this.grant.expiresAt) {
-			throw new CancellationError();
-		}
-		this._checkLane();
-	}
-
-	isAuthorized(): boolean {
-		try {
-			this.authorize();
-			return true;
-		} catch {
-			return false;
-		}
-	}
-
-	open(id: number): void {
-		if (id <= this._lastStream) {
-			// Stream IDs only increase, so a repeated ID could address another stream.
-			this._owner.revoke(this);
-			return;
-		}
-		this._lastStream = id;
-		if (this._streams.size >= gitHubEnvironmentMaxStreams) {
-			this._owner.send({ binding: this.id, kind: 'reset', stream: id });
-			return;
-		}
-		const store = new DisposableStore();
-		const stream: IServedStream = { store, ready: false, dispose: () => store.dispose() };
-		this._streams.set(id, stream);
-		const cts = new CancellationTokenSource();
-		store.add(toDisposable(() => cts.dispose(true)));
-		this._serve(id, stream, cts.token).catch(onUnexpectedError);
-	}
-
-	receive(frame: GitHubEnvironmentStreamFrame): void {
-		const stream = this._streams.get(frame.stream);
-		if (!stream || stream.store.isDisposed) {
-			return;
-		}
-		if (stream.ready) {
-			this._pool.receive(frame);
-			if (frame.kind === 'reset') {
-				this._streams.deleteAndDispose(frame.stream);
-			}
-			return;
-		}
-		// Before `ready`, a client may only cancel its open.
-		this._streams.deleteAndDispose(frame.stream);
-		if (frame.kind !== 'reset') {
-			this._owner.send({ binding: this.id, kind: 'reset', stream: frame.stream });
-		}
-	}
-
-	private async _serve(id: number, stream: IServedStream, token: CancellationToken): Promise<void> {
-		try {
-			const endpoint = await this.grant.server.openStream(token);
-			if (stream.store.isDisposed) {
-				endpoint.dispose();
-				return;
-			}
-			stream.store.add(endpoint);
-			this.authorize();
-			const relay = stream.store.add(this._pool.openPipelined(id));
-			stream.ready = true;
-			if (!this._owner.send({ binding: this.id, kind: 'ready', stream: id })) {
-				throw new Error('Could not send a GitHub Environment server frame');
-			}
-			this._check(stream);
-			await Promise.all([this._upload(relay, endpoint, stream), this._download(endpoint, relay, stream)]);
-			if (!stream.store.isDisposed) {
-				this._streams.deleteAndDispose(id);
-			}
-		} catch {
-			this._terminate(id, stream);
-		}
-	}
-
-	/**
-	 * Client to server. Each write drains into the server before the next read returns the client's credit, while the
-	 * client keeps up to one window of frames in flight.
-	 */
-	private async _upload(relay: IGitHubEnvironmentServerStream, endpoint: IGitHubEnvironmentServerStream, stream: IServedStream): Promise<void> {
-		while (true) {
-			const data = await relay.read();
-			this._check(stream);
-			if (!data) {
-				await endpoint.end();
-				this._check(stream);
-				return;
-			}
-			await endpoint.write(data);
-			this._check(stream);
-			await endpoint.drain();
-			this._check(stream);
-		}
-	}
-
-	/** Server to client. The pipelined stream keeps one window in flight and waits only for its oldest write to drain. */
-	private async _download(endpoint: IGitHubEnvironmentServerStream, relay: IGitHubEnvironmentServerStream, stream: IServedStream): Promise<void> {
-		while (true) {
-			const data = await endpoint.read();
-			this._check(stream);
-			if (!data) {
-				await relay.end();
-				this._check(stream);
-				return;
-			}
-			await relay.write(data);
-			this._check(stream);
-		}
-	}
-
-	private _check(stream: IServedStream): void {
-		if (stream.store.isDisposed) {
-			throw new CancellationError();
-		}
-		this.authorize();
-	}
-
-	private _terminate(id: number, stream: IServedStream): void {
-		if (stream.store.isDisposed || this._store.isDisposed) {
-			// Already closed by the client, the binding's revocation or the connection.
-			return;
-		}
-		if (!this.isAuthorized()) {
-			this._owner.revoke(this);
-			return;
-		}
-		if (stream.ready) {
-			// Does nothing when the pool already closed the stream, in which case it told the client.
-			this._pool.reset(id);
-			this._streams.deleteAndDispose(id);
-		} else {
-			this._streams.deleteAndDispose(id);
-			this._owner.send({ binding: this.id, kind: 'reset', stream: id });
-		}
+		// Stop the pool first so revocation doesn't send a reset for every socket.
+		this.pool = this.add(new GitHubEnvironmentStreamPool(send));
+		this.streams = this.add(new DisposableMap<number, DisposableStore>());
 	}
 }
 
-/**
- * Serves one connection's bindings to the granted VS Code Server: binds on request, bridges each opened stream to
- * its own server stream, and revokes bindings when the grant is withdrawn or replaced, expires, or the connection's
- * authorization lapses. Disposing it, when the connection closes, closes every server stream without notifying.
- */
+/** Owns the bindings and server sockets for one physical Mission Control connection. */
 export class GitHubEnvironmentServerHost extends Disposable {
-	private readonly _bindings = this._register(new DisposableMap<string, GitHubEnvironmentServerBinding>());
-	private readonly _owner: IBindingOwner = {
-		isCurrent: binding => !this._store.isDisposed && this._bindings.get(binding.id) === binding && this._grant.get() === binding.grant,
-		send: frame => this._send(frame),
-		revoke: binding => this._revoke(binding),
-	};
+	private readonly _bindings = this._register(new DisposableMap<string, Binding>());
 
 	constructor(
 		private readonly _grant: IObservable<IGitHubEnvironmentServerGrant | undefined>,
 		private readonly _lane: IGitHubEnvironmentServerLane,
 	) {
 		super();
-		this._register(autorun(reader => {
-			const grant = this._grant.read(reader);
+		this._register(Event.any(Event.fromObservableLight(this._grant), this._lane.onDidChangeAuthorization)(() => {
 			for (const binding of [...this._bindings.values()]) {
-				if (binding.grant !== grant) {
+				if (!this._authorized(binding)) {
 					this._revoke(binding);
 				}
 			}
 		}));
-		this._register(this._lane.onDidChangeAuthorization(() => {
-			for (const binding of [...this._bindings.values()]) {
-				if (!binding.isAuthorized()) {
+	}
+
+	private _authorized(binding: Binding): boolean {
+		if (this._store.isDisposed || binding.isDisposed || this._bindings.get(binding.id) !== binding
+			|| this._grant.get() !== binding.grant || Date.now() >= binding.grant.expiresAt) {
+			return false;
+		}
+		try {
+			binding.checkLane();
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	private _open(binding: Binding, id: number): void {
+		if (id <= binding.lastStream) {
+			this._revoke(binding);
+			return;
+		}
+		binding.lastStream = id;
+		if (binding.streams.size >= gitHubEnvironmentMaxStreams) {
+			this._send({ binding: binding.id, kind: 'reset', stream: id });
+			return;
+		}
+		const store = new DisposableStore();
+		binding.streams.set(id, store);
+		this._serve(binding, id, store).catch(onUnexpectedError);
+	}
+
+	private async _serve(binding: Binding, id: number, store: DisposableStore): Promise<void> {
+		const check = () => {
+			if (store.isDisposed || !this._authorized(binding)) {
+				throw new CancellationError();
+			}
+		};
+		let relay: IGitHubEnvironmentServerStream | undefined;
+		try {
+			const endpoint = await binding.grant.server.openStream(cancelOnDispose(store));
+			if (store.isDisposed) {
+				endpoint.dispose();
+				return;
+			}
+			store.add(endpoint);
+			check();
+			relay = store.add(binding.pool.open(id));
+			if (!this._send({ binding: binding.id, kind: 'ready', stream: id })) {
+				return;
+			}
+			const pipe = async (from: IGitHubEnvironmentServerStream, to: IGitHubEnvironmentServerStream) => {
+				while (true) {
+					check();
+					const data = await from.read();
+					check();
+					if (!data) {
+						await to.end();
+						check();
+						return;
+					}
+					await to.write(data);
+					// Only drain the socket before returning credit; the relay pipelines its writes.
+					if (to === endpoint) {
+						check();
+						await to.drain();
+					}
+				}
+			};
+			await Promise.all([pipe(relay, endpoint), pipe(endpoint, relay)]);
+		} catch {
+			if (!store.isDisposed) {
+				if (!this._authorized(binding)) {
 					this._revoke(binding);
+				} else if (!relay) {
+					this._send({ binding: binding.id, kind: 'reset', stream: id });
 				}
 			}
-		}));
+		} finally {
+			binding.streams.deleteAndDispose(id);
+		}
 	}
 
 	receive(frame: GitHubEnvironmentServerFrame): void {
@@ -294,14 +195,22 @@ export class GitHubEnvironmentServerHost extends Disposable {
 				this._revoke(binding);
 				return;
 		}
-		if (!binding.isAuthorized()) {
+		if (!this._authorized(binding)) {
 			this._revoke(binding);
 			return;
 		}
 		if (frame.kind === 'open') {
-			binding.open(frame.stream);
-		} else {
-			binding.receive(frame);
+			this._open(binding, frame.stream);
+		} else if (binding.pool.has(frame.stream)) {
+			if (!binding.pool.receive(frame)) {
+				binding.streams.deleteAndDispose(frame.stream);
+			}
+		} else if (binding.streams.has(frame.stream)) {
+			// Before ready only a cancellation is valid.
+			binding.streams.deleteAndDispose(frame.stream);
+			if (frame.kind !== 'reset') {
+				this._send({ binding: binding.id, kind: 'reset', stream: frame.stream });
+			}
 		}
 	}
 
@@ -314,7 +223,7 @@ export class GitHubEnvironmentServerHost extends Disposable {
 		}
 		const grant = this._grant.get();
 		let checkLane: (() => void) | undefined;
-		if (grant && isUsableGitHubEnvironmentServerGrant(grant) && this._bindings.size < maxBindings) {
+		if (grant && isUsableGrant(grant) && this._bindings.size < maxBindings) {
 			try {
 				checkLane = this._lane.captureAuthorization(grant);
 			} catch {
@@ -325,23 +234,28 @@ export class GitHubEnvironmentServerHost extends Disposable {
 			this._send({ binding: id, kind: 'revoke' });
 			return;
 		}
-		const binding = new GitHubEnvironmentServerBinding(id, grant, checkLane, this._owner);
+		const binding: Binding = new Binding(id, grant, checkLane, frame => {
+			if (!this._authorized(binding) || !this._send({ ...frame, binding: id })) {
+				throw new Error('Could not send a GitHub Environment server frame');
+			}
+		});
 		this._bindings.set(id, binding);
+		binding.add(disposableLongTimeout(() => this._revoke(binding), grant.expiresAt - Date.now()));
 		if (!this._send({ binding: id, kind: 'bound', connectionToken: grant.server.connectionToken, expiresAt: grant.expiresAt })) {
 			this._drop(binding);
-		} else if (!binding.isAuthorized()) {
+		} else if (!this._authorized(binding)) {
 			this._revoke(binding);
 		}
 	}
 
-	private _revoke(binding: GitHubEnvironmentServerBinding): void {
+	private _revoke(binding: Binding): void {
 		if (this._drop(binding)) {
 			this._send({ binding: binding.id, kind: 'revoke' });
 		}
 	}
 
 	/** Closes a binding's server streams without notifying the client. */
-	private _drop(binding: GitHubEnvironmentServerBinding): boolean {
+	private _drop(binding: Binding): boolean {
 		if (this._bindings.get(binding.id) !== binding) {
 			return false;
 		}

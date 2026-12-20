@@ -102,10 +102,10 @@ suite('GitHub Environment managed authority', () => {
 			protected override readonly _isWeb = web;
 		};
 		const bridge = store.add(new Resolver(context, upcastPartial<IWorkbenchEnvironmentService>({ isExtensionDevelopment, remoteAuthority: target }), inventory, hosts));
-		return { streams, server, capability, bridge, client, resolve: (requested = target) => resolveGitHubEnvironment(bridge, requested, CancellationToken.None) };
+		return { streams, server, capability, bridge, client, discovered, resolve: (requested = target) => resolveGitHubEnvironment(bridge, requested, CancellationToken.None) };
 	}
 
-	test('the existing managed socket factory upgrades two streams over real extension RPC', async () => {
+	test('managed sockets upgrade independently and report server EOF as a close over extension RPC', async () => {
 		const { bridge, streams, server } = fixture();
 		const toMain = store.add(new Emitter<VSBuffer>());
 		const toExt = store.add(new Emitter<VSBuffer>());
@@ -127,7 +127,9 @@ suite('GitHub Environment managed authority', () => {
 		const bytes = VSBuffer.wrap(new Uint8Array([0, 128, 255]));
 		await streams[1].input.complete(bytes);
 		assert.deepStrictEqual([...(await data).buffer], [...bytes.buffer]);
-		management.end();
+		const closed = Event.toPromise(management.onClose);
+		await streams[0].input.complete(undefined);
+		await closed;
 		extensionHost.end();
 		await Promise.all(streams.map(s => s.closed.p));
 		assert.deepStrictEqual(streams.map(s => s.writes[0].split('\r\n')[0]), [
@@ -179,7 +181,7 @@ suite('GitHub Environment managed authority', () => {
 		const { streams, resolve, capability, server } = fixture();
 		capability.set(undefined, undefined);
 		await assert.rejects(resolve(), /does not offer/);
-		for (const connectionToken of [undefined, '', 'invalid/token']) {
+		for (const connectionToken of [undefined, '', 'invalid/token', 'a'.repeat(1025)]) {
 			capability.set(upcastPartial<IGitHubEnvironmentServer>({ connectionToken, openStream: server.openStream }), undefined);
 			await assert.rejects(resolve(), { message: 'This GitHub Environment did not provide valid VS Code Server authentication.' });
 		}
@@ -223,8 +225,8 @@ suite('GitHub Environment managed authority', () => {
 		assert.strictEqual(late.closed.isSettled, true);
 	});
 
-	test('superseding a pending server grant cancels its lifetime before a replacement can dial', async () => {
-		const { client, resolve, capability, streams } = fixture();
+	async function pendingGrant() {
+		const { client, resolve, capability, streams, discovered } = fixture();
 		const pending = new DeferredPromise<typeof capability>();
 		const started = new DeferredPromise<CancellationToken>();
 		client.acquireGitHubEnvironmentServer = lifetime => {
@@ -234,12 +236,46 @@ suite('GitHub Environment managed authority', () => {
 		const cancelled = assert.rejects(resolve(), isCancellationError);
 		const lifetime = await started.p;
 		client.acquireGitHubEnvironmentServer = async () => capability;
+		return { resolve, streams, discovered, cancelled, lifetime, complete: () => pending.complete(capability) };
+	}
+
+	test('withdrawing discovery cancels a pending grant without waiting for owner approval', async () => {
+		const { discovered, cancelled, lifetime, complete } = await pendingGrant();
+		discovered.set(new Set(), undefined);
+		const withdrawn = lifetime.isCancellationRequested;
+		await complete();
+		await cancelled;
+		assert.ok(withdrawn);
+	});
+
+	test('superseding a pending server grant cancels its lifetime before a replacement can dial', async () => {
+		const { resolve, streams, cancelled, lifetime, complete } = await pendingGrant();
 		const replacement = await resolve();
 		await cancelled;
-		await pending.complete(capability);
+		await complete();
 		const socket = await replacement.makeConnection();
 		assert.deepStrictEqual([lifetime.isCancellationRequested, streams.length], [true, 1]);
 		socket.end();
+	});
+
+	test('a large coalesced protocol write drains before subsequent data', async () => {
+		const { streams, resolve } = fixture();
+		const socket = await (await resolve()).makeConnection();
+		const writes: VSBuffer[] = [];
+		streams[0].write = async data => { writes.push(data); };
+		const payload = VSBuffer.wrap(new Uint8Array(5 * 1024 * 1024 + 11).fill(251));
+		payload.buffer[0] = 1;
+		payload.buffer[payload.byteLength - 1] = 2;
+		const previous = VSBuffer.fromString('previous');
+		const next = VSBuffer.fromString('next');
+		socket.send(previous.buffer);
+		socket.send(payload.buffer);
+		socket.send(next.buffer);
+		await streams[0].flushed.complete();
+		await socket.drain?.();
+		assert.ok(VSBuffer.concat(writes).equals(VSBuffer.concat([previous, payload, next])));
+		socket.end();
+		await streams[0].closed.p;
 	});
 
 	test('a stalled writer cannot grow the queue indefinitely or block the other stream', async () => {

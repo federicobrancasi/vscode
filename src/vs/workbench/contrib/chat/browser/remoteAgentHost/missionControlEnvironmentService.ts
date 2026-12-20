@@ -85,7 +85,7 @@ export class MissionControlEnvironmentService extends Disposable implements IMis
 		this._register(toDisposable(() => this._withdraw()));
 		this._register(_api.onDidChangeAccount(account => {
 			// Activating the provider for the first lookup can announce that very account before the lookup returns.
-			if (this._initializing && !this._accountKey && account && (!this._initializingAccount || this._initializingAccount === account)) {
+			if (this._initializing && !this._accountKey && account && !this._initializingAccount) {
 				this._initializingAccount = account;
 				return;
 			}
@@ -192,11 +192,14 @@ export class MissionControlEnvironmentService extends Disposable implements IMis
 
 	private async _initialize(generation: number): Promise<void> {
 		const account = await this._api.getAccountKey();
-		const own = account ? await this._local.getMissionControlEnvironmentId?.() : undefined;
 		this._checkGeneration(generation);
 		if (this._initializingAccount && this._initializingAccount !== account) {
 			throw new CancellationError();
 		}
+		// An account change during the local lookup must start fresh discovery, not look like initial activation.
+		this._initializingAccount = account;
+		const own = account ? await this._local.getMissionControlEnvironmentId?.() : undefined;
+		this._checkGeneration(generation);
 		if (account !== this._accountKey) {
 			this._withdraw();
 			this._accountKey = account;

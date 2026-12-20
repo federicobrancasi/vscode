@@ -20,7 +20,7 @@ import type { IMissionControlServerSession } from '../../node/missionControl/mis
 suite('Mission Control temporary editor access', () => {
 	const store = ensureNoDisposablesAreLeakedInTestSuite();
 
-	function setupAccess() {
+	function setupAccess(onStop?: () => void) {
 		const registration = observableValue<IMissionControlEditorRegistration | undefined>('registration', { environmentId: 'env', owner: 'owner' });
 		const expired = store.add(new Emitter<void>());
 		const lane = () => upcastPartial<IProtocolTransport>({
@@ -34,7 +34,7 @@ suite('Mission Control temporary editor access', () => {
 		let stopped = 0;
 		const session: IMissionControlServerSession = {
 			server: upcastPartial<IGitHubEnvironmentServer>({ connectionToken: 'fixture' }),
-			pid: 1, onDidExit: exit.event, dispose() { }, async stop() { stopped++; }
+			pid: 1, onDidExit: exit.event, dispose() { }, async stop() { stopped++; onStop?.(); }
 		};
 		const control = store.add(new MissionControlEditorAccess(registration, {
 			verifiedClient: transport => transport === first || transport === other ? { label: 'Verified client' } : undefined,
@@ -72,7 +72,6 @@ suite('Mission Control temporary editor access', () => {
 		assert.ok(grant);
 		assert.deepStrictEqual([before, await decision, control.owns(other, grant), await control.request(other, 'd', () => { }), await control.request(first, 'e', () => { })], [false, true, false, false, true]);
 		await control.stop();
-
 	});
 
 	test('a cancelled request cannot be replayed against a new opt-in', async () => {
@@ -113,6 +112,21 @@ suite('Mission Control temporary editor access', () => {
 		await starts.complete();
 		await Promise.all([stopped, rejected]);
 		assert.deepStrictEqual([await decision, control.grant.get(), fixture.stopped, await control.getStatus()], [false, undefined, 1, { state: 'off' }]);
+	});
+
+	test('a failed stop permits a new trial only after the owned process exits', async () => {
+		const { control, first, starts, confirm, exit } = setupAccess(() => { throw new Error('Stop timed out'); });
+		await control.start();
+		const decision = control.request(first, 'binding', () => { });
+		await starts.complete();
+		await confirm();
+		assert.ok(await decision);
+		await assert.rejects(control.stop(), /Stop timed out/);
+		await assert.rejects(control.start());
+		assert.strictEqual(control.grant.get(), undefined);
+		exit.fire();
+		await control.start();
+		await control.stop();
 	});
 
 	for (const cause of ['expiry', 'withdrawal', 'replacement', 'identity', 'exit'] as const) {

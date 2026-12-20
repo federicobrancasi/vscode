@@ -4,235 +4,204 @@
  *--------------------------------------------------------------------------------------------*/
 
 import assert from 'assert';
-import { constObservable, IObservable } from '../../../../../base/common/observable.js';
-import { mock } from '../../../../../base/test/common/mock.js';
+import { CancellationToken } from '../../../../../base/common/cancellation.js';
+import { Emitter } from '../../../../../base/common/event.js';
+import { constObservable } from '../../../../../base/common/observable.js';
+import { upcastPartial } from '../../../../../base/test/common/mock.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
 import { AgentHostClientConnectionKind } from '../../../../../platform/agentHost/common/agentHostTelemetry.js';
 import { IAgentConnection } from '../../../../../platform/agentHost/common/agentService.js';
+import { cloudSandboxAddress } from '../../../../../platform/agentHost/common/cloudSandboxAgentHost.js';
 import { GitHubEnvironmentsAvailableContext, GitHubEnvironmentsEnabledSettingId, IMissionControlEnvironmentService } from '../../../../../platform/agentHost/common/missionControlEnvironment.js';
-import { IRemoteAgentHostCloudSandboxConnection, IRemoteAgentHostConnectionInfo, IRemoteAgentHostEntry, IRemoteAgentHostService, IRemoteAgentHostWebSocketConnection, RemoteAgentHostConnectionStatus, RemoteAgentHostEntryType, RemoteAgentHostsEnabledSettingId } from '../../../../../platform/agentHost/common/remoteAgentHostService.js';
-import type { InitializeResult } from '../../../../../platform/agentHost/common/state/protocol/common/commands.js';
+import { IRemoteAgentHostEntry, IRemoteAgentHostService, RemoteAgentHostConnectionStatus, RemoteAgentHostEntryType, RemoteAgentHostsEnabledSettingId } from '../../../../../platform/agentHost/common/remoteAgentHostService.js';
 import { CommandsRegistry } from '../../../../../platform/commands/common/commands.js';
 import { TestConfigurationService } from '../../../../../platform/configuration/test/common/testConfigurationService.js';
 import { ContextKeyService } from '../../../../../platform/contextkey/browser/contextKeyService.js';
 import { IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
-import { IConfirmation, IConfirmationResult, IDialogService } from '../../../../../platform/dialogs/common/dialogs.js';
+import { IDialogService } from '../../../../../platform/dialogs/common/dialogs.js';
 import { TestInstantiationService } from '../../../../../platform/instantiation/test/common/instantiationServiceMock.js';
 import { ILogService, NullLogService } from '../../../../../platform/log/common/log.js';
-import { INotification, INotificationHandle, INotificationService } from '../../../../../platform/notification/common/notification.js';
-import { TestNotificationService } from '../../../../../platform/notification/test/common/testNotificationService.js';
-import { IProgress, IProgressOptions, IProgressService, IProgressStep, Progress } from '../../../../../platform/progress/common/progress.js';
+import { INotificationService } from '../../../../../platform/notification/common/notification.js';
+import { IProgressService, Progress } from '../../../../../platform/progress/common/progress.js';
 import { IQuickInputService, IQuickPickItem } from '../../../../../platform/quickinput/common/quickInput.js';
 import { IWorkbenchEnvironmentService } from '../../../../services/environment/common/environmentService.js';
 import { ChatContextKeys } from '../../common/actions/chatContextKeys.js';
 import { GitHubEnvironmentRelayTestContribution, TEST_GITHUB_ENVIRONMENT_RELAY_ID, TestGitHubEnvironmentRelayAction } from '../../electron-browser/gitHubEnvironmentRelayTest.js';
 
-class TestConnection extends mock<IAgentConnection>() {
-	override readonly initializeResult: IObservable<InitializeResult | undefined>;
-	tests = 0;
-	reply = async () => { };
-
-	constructor(override readonly clientId: string, override readonly clientConnectionKind: AgentHostClientConnectionKind = AgentHostClientConnectionKind.MissionControl, passive = false) {
-		super();
-		this.initializeResult = constObservable<InitializeResult | undefined>({ protocolVersion: '1', serverSeq: 0, snapshots: [], _meta: passive ? { 'copilot.passive': true } : undefined });
-	}
-
-	override testGitHubEnvironmentRelay(): Promise<void> {
-		this.tests++;
-		return this.reply();
-	}
-}
-
-class TestRemoteAgentHostService extends mock<IRemoteAgentHostService>() {
-	override connections: IRemoteAgentHostConnectionInfo[] = [];
-	private readonly _hosts = new Map<string, { readonly entry: IRemoteAgentHostEntry; readonly client: IAgentConnection | undefined }>();
-
-	set(name: string, connection: IRemoteAgentHostCloudSandboxConnection | IRemoteAgentHostWebSocketConnection, client: IAgentConnection | undefined): void {
-		this._hosts.set(connection.address, { entry: { name, connection }, client });
-		this.connections = [...this._hosts].map(([address, host]) => ({
-			address, name: host.entry.name, clientId: host.client?.clientId,
-			status: host.client ? RemoteAgentHostConnectionStatus.connected : RemoteAgentHostConnectionStatus.disconnected,
-		}));
-	}
-
-	override getEntryByAddress(address: string): IRemoteAgentHostEntry | undefined {
-		return this._hosts.get(address)?.entry;
-	}
-
-	override getConnection(address: string): IAgentConnection | undefined {
-		return this._hosts.get(address)?.client;
-	}
-}
-
-class TestDialogService extends mock<IDialogService>() {
-	readonly messages: string[] = [];
-	confirmed = true;
-	onConfirm = () => { };
-
-	override async confirm(confirmation: IConfirmation): Promise<IConfirmationResult> {
-		this.messages.push(confirmation.message);
-		this.onConfirm();
-		return { confirmed: this.confirmed };
-	}
-}
-
-class TestProgressService extends mock<IProgressService>() {
-	override withProgress<R>(_options: IProgressOptions, task: (progress: IProgress<IProgressStep>) => Promise<R>): Promise<R> {
-		return task(Progress.None);
-	}
-}
-
-class RecordingNotificationService extends TestNotificationService {
-	readonly messages: string[] = [];
-
-	override notify(notification: INotification): INotificationHandle {
-		this.messages.push(String(notification.message));
-		return super.notify(notification);
-	}
-}
-
-function userLocal(id: string): IRemoteAgentHostCloudSandboxConnection {
-	return { type: RemoteAgentHostEntryType.CloudSandbox, address: `cloudsandbox:${id}`, environmentId: id, environmentKind: 'user-local' };
-}
-
 suite('TestGitHubEnvironmentRelayAction', () => {
 	const store = ensureNoDisposablesAreLeakedInTestSuite();
 
 	function createFixture() {
+		const services = store.add(new TestInstantiationService());
 		const configuration = new TestConfigurationService({ [RemoteAgentHostsEnabledSettingId]: true, [GitHubEnvironmentsEnabledSettingId]: true });
-		const contextKeyService = store.add(new ContextKeyService(configuration));
-		ChatContextKeys.enabled.bindTo(contextKeyService).set(true);
-		GitHubEnvironmentsAvailableContext.bindTo(contextKeyService);
-		const remote = new TestRemoteAgentHostService();
-		const inventory = {
-			enabled: true, accountKey: 'account',
-			discoveredOnlineHostIds: constObservable(new Set(['env_1', 'env_2', 'env_3', 'env_4', 'env_5', 'own'])),
-			ownEnvironmentId: constObservable('own'),
-		};
-		const dialogs = new TestDialogService();
-		const notifications = new RecordingNotificationService();
+		const context = store.add(new ContextKeyService(configuration));
+		const chat = ChatContextKeys.enabled.bindTo(context);
+		chat.set(true);
+		const available = GitHubEnvironmentsAvailableContext.bindTo(context);
+		const online = new Set<string>();
+		const inventory = { enabled: true, accountKey: 'account', discoveredOnlineHostIds: constObservable(online), ownEnvironmentId: constObservable('own') };
+		const changes = store.add(new Emitter<void>());
+		const hosts = new Map<string, { entry: IRemoteAgentHostEntry; client: IAgentConnection; connected: boolean }>();
 		const picks: string[][] = [];
-		const picker = { choose: (items: readonly IQuickPickItem[]): IQuickPickItem | undefined => items[0] };
-		const instantiation = store.add(new TestInstantiationService());
-		instantiation.stub(IRemoteAgentHostService, remote);
-		instantiation.stub(IMissionControlEnvironmentService, inventory);
-		instantiation.stub(IContextKeyService, contextKeyService);
-		instantiation.stub(IDialogService, dialogs);
-		instantiation.stub(IProgressService, new TestProgressService());
-		instantiation.stub(INotificationService, notifications);
-		instantiation.stub(ILogService, new NullLogService());
-		instantiation.stub(IQuickInputService, new class extends mock<IQuickInputService>() { }());
-		instantiation.stub(IQuickInputService, 'pick', async (items: readonly IQuickPickItem[]) => {
-			picks.push(items.map(item => item.label));
-			return picker.choose(items);
+		const confirmations: string[] = [];
+		const sent: string[] = [];
+		const messages: string[] = [];
+		const ui = {
+			choice: 0, confirmed: true, cancel: false, settled: 0,
+			onPick: () => { }, onConfirm: () => { }, reply: async (_token: CancellationToken) => { },
+		};
+
+		function add(id: string, name = id, kind: 'user-local' | 'sandbox' | 'direct' | 'passive' = 'user-local') {
+			const address = cloudSandboxAddress(id);
+			const entry: IRemoteAgentHostEntry = {
+				name, connection: kind === 'direct' ? { type: RemoteAgentHostEntryType.WebSocket, address }
+					: { type: RemoteAgentHostEntryType.CloudSandbox, address, environmentId: id, environmentKind: kind === 'sandbox' ? undefined : 'user-local' },
+			};
+			const client = upcastPartial<IAgentConnection>({
+				clientId: id, clientConnectionKind: kind === 'direct' ? AgentHostClientConnectionKind.DirectWebSocket : AgentHostClientConnectionKind.MissionControl,
+				initializeResult: constObservable({ protocolVersion: '1', serverSeq: 0, snapshots: [], _meta: kind === 'passive' ? { 'copilot.passive': true } : undefined }),
+				testGitHubEnvironmentRelay(token) { sent.push(id); return ui.reply(token); },
+			});
+			const host = { entry, client, connected: true };
+			online.add(id);
+			hosts.set(address, host);
+			changes.fire();
+			return (connected: boolean) => {
+				host.connected = connected;
+				changes.fire();
+			};
+		}
+
+		services.stub(IRemoteAgentHostService, {
+			onDidChangeConnections: changes.event,
+			get connections() {
+				return [...hosts].map(([address, { entry, client, connected }]) => ({
+					address, name: entry.name, clientId: client.clientId,
+					status: connected ? RemoteAgentHostConnectionStatus.connected : RemoteAgentHostConnectionStatus.disconnected,
+				}));
+			},
+			getEntryByAddress: address => hosts.get(address)?.entry,
+			getConnection: address => hosts.get(address)?.connected ? hosts.get(address)?.client : undefined,
 		});
-		const run = () => instantiation.invokeFunction(accessor => new TestGitHubEnvironmentRelayAction().run(accessor));
-		return { remote, inventory, dialogs, notifications, picks, picker, instantiation, run };
+		services.stub(IMissionControlEnvironmentService, inventory);
+		services.stub(IContextKeyService, context);
+		services.stub(ILogService, new NullLogService());
+		services.stub(INotificationService, { info: message => messages.push(String(message)), warn: message => messages.push(String(message)) });
+		services.stub(IQuickInputService, {}, 'pick', async (items: readonly IQuickPickItem[]) => {
+			picks.push(items.map(item => item.label));
+			ui.onPick();
+			return items[ui.choice];
+		});
+		services.stub(IDialogService, {
+			async confirm({ message }) {
+				confirmations.push(message);
+				ui.onConfirm();
+				return { confirmed: ui.confirmed };
+			},
+		});
+		services.stub(IProgressService, {
+			async withProgress(_options, task, cancel) {
+				const pending = task(Progress.None);
+				if (ui.cancel) {
+					cancel?.();
+				}
+				const result = await pending;
+				ui.settled++;
+				return result;
+			},
+		});
+		const run = () => new TestGitHubEnvironmentRelayAction().run(services);
+		return { add, run, ui, inventory, online, available, chat, picks, confirmations, sent, messages, changes };
 	}
 
-	test('registers the command only in local windows run from source', () => {
-		const fixture = createFixture();
-		const registered = (isBuilt: boolean, remoteAuthority: string | undefined) => {
-			fixture.instantiation.stub(IWorkbenchEnvironmentService, { isBuilt, remoteAuthority });
-			const contribution = fixture.instantiation.createInstance(GitHubEnvironmentRelayTestContribution);
+	test('registers only in local windows run from source', () => {
+		const registered = (isBuilt: boolean, remoteAuthority?: string) => {
+			const contribution = new GitHubEnvironmentRelayTestContribution(upcastPartial<IWorkbenchEnvironmentService>({ isBuilt, remoteAuthority }));
 			const result = !!CommandsRegistry.getCommand(TEST_GITHUB_ENVIRONMENT_RELAY_ID);
 			contribution.dispose();
 			return result;
 		};
-
-		assert.deepStrictEqual([registered(false, undefined), registered(true, undefined), registered(false, 'ssh-remote+host')], [true, false, false]);
+		assert.deepStrictEqual([registered(false), registered(true), registered(false, 'ssh-remote+host')], [true, false, false]);
 	});
 
-	test('tests only the connected user-local environment that the user picks and confirms', async () => {
-		const fixture = createFixture();
-		const laptop = new TestConnection('laptop');
-		const desktop = new TestConnection('desktop');
-		const others = [
-			new TestConnection('passive', AgentHostClientConnectionKind.MissionControl, true),
-			new TestConnection('sandbox'),
-			new TestConnection('direct', AgentHostClientConnectionKind.DirectWebSocket),
-		];
-		fixture.remote.set('Laptop', userLocal('env_1'), laptop);
-		fixture.remote.set('Desktop', userLocal('env_2'), desktop);
-		fixture.remote.set('Passive', userLocal('env_3'), others[0]);
-		fixture.remote.set('Sandbox', { type: RemoteAgentHostEntryType.CloudSandbox, address: 'cloudsandbox:env_4', environmentId: 'env_4' }, others[1]);
-		fixture.remote.set('Direct', { type: RemoteAgentHostEntryType.WebSocket, address: 'localhost:4321' }, others[2]);
-		fixture.remote.set('Offline', userLocal('env_5'), undefined);
-		fixture.picker.choose = items => items[1];
-
-		fixture.dialogs.confirmed = false;
-		const declined = await fixture.run();
-		fixture.dialogs.confirmed = true;
-		const confirmed = await fixture.run();
-
-		assert.deepStrictEqual({
-			outcomes: [declined, confirmed],
-			picks: fixture.picks,
-			tests: [laptop, desktop, ...others].map(connection => connection.tests),
-			notifications: fixture.notifications.messages,
-		}, {
-			outcomes: ['canceled', 'passed'],
-			picks: [['Laptop', 'Desktop'], ['Laptop', 'Desktop']],
-			tests: [0, 1, 0, 0, 0],
-			notifications: ['The relay test to \'Desktop\' passed: a matching reply arrived.'],
+	test('only sends to an explicitly picked and confirmed, connected remote user-local relay', async () => {
+		const { add, run, ui, online, picks, confirmations, sent, messages } = createFixture();
+		add('Laptop');
+		add('Desktop');
+		add('a', 'Shared');
+		add('b', 'Shared');
+		add('own');
+		add('old');
+		online.delete('old');
+		add('offline')(false);
+		add('passive', 'Passive', 'passive');
+		add('sandbox', 'Sandbox', 'sandbox');
+		add('direct', 'Direct', 'direct');
+		ui.choice = -1;
+		const canceled = await run();
+		ui.choice = 1;
+		ui.confirmed = false;
+		const declined = await run();
+		ui.confirmed = true;
+		assert.deepStrictEqual({ outcomes: [canceled, declined, await run()], picks, confirmations, sent, messages }, {
+			outcomes: ['canceled', 'canceled', 'passed'], picks: Array(3).fill(['Laptop', 'Desktop']),
+			confirmations: Array(2).fill('Test the Relay to \'Desktop\'?'), sent: ['Desktop'], messages: ['The relay test to \'Desktop\' passed: a matching reply arrived.'],
 		});
 	});
 
-	test('reports a bounded failure without retrying', async () => {
-		const fixture = createFixture();
-		const laptop = new TestConnection('laptop');
-		laptop.reply = async () => { throw new Error('env_1 /Users/someone/secret'); };
-		fixture.remote.set('Laptop', userLocal('env_1'), laptop);
-
-		const outcome = await fixture.run();
-
-		assert.deepStrictEqual([outcome, laptop.tests, fixture.notifications.messages], ['failed', 1, ['The relay test to \'Laptop\' failed: no matching reply arrived.']]);
+	test('requires AI, availability, enabled inventory and an account even for direct command invocation', async () => {
+		const { add, run, chat, available, inventory, picks } = createFixture();
+		add('Laptop');
+		chat.set(false);
+		const results = [await run()];
+		chat.set(true);
+		available.set(false);
+		results.push(await run());
+		available.set(true);
+		inventory.enabled = false;
+		results.push(await run());
+		inventory.enabled = true;
+		inventory.accountKey = '';
+		assert.deepStrictEqual([[...results, await run()], picks], [Array(4).fill('unavailable'), []]);
 	});
 
-	test('lists only discovered remote environments and aborts on an account change', async () => {
-		const fixture = createFixture();
-		const target = new TestConnection('desktop');
-		fixture.remote.set('This Computer', userLocal('own'), new TestConnection('local'));
-		fixture.remote.set('Outdated', userLocal('old'), new TestConnection('old'));
-		fixture.remote.set('Desktop', userLocal('env_1'), target);
-		fixture.dialogs.onConfirm = () => { fixture.inventory.accountKey = 'another-account'; };
-		const beforeSend = await fixture.run();
-		const sent = target.tests;
-		fixture.dialogs.onConfirm = () => { };
-		target.reply = async () => { fixture.inventory.accountKey = 'account'; };
-		const afterSend = await fixture.run();
-		assert.deepStrictEqual({ picks: fixture.picks, beforeSend, sent, afterSend, total: target.tests }, {
-			picks: [['Desktop'], ['Desktop']], beforeSend: 'failed', sent: 0, afterSend: 'failed', total: 1,
+	test('fails closed on duplicate names, replacement clients and soft reconnects during selection or confirmation', async () => {
+		const { add, run, ui, picks, sent, changes } = createFixture();
+		const connect = add('a', 'Laptop');
+		const reconnect = () => { connect(false); connect(true); };
+		ui.onPick = reconnect;
+		const results = [await run()];
+		ui.onPick = () => { };
+		ui.onConfirm = reconnect;
+		results.push(await run());
+		ui.onConfirm = () => add('a', 'Laptop');
+		results.push(await run());
+		ui.onConfirm = () => add('b', 'Laptop');
+		results.push(await run(), await run());
+		assert.deepStrictEqual({ results, picks, sent, listening: changes.hasListeners() }, {
+			results: Array(5).fill('failed'), picks: Array(4).fill(['Laptop']), sent: [], listening: false,
 		});
 	});
 
-	test('fails closed when unavailable, stale or ambiguous', async () => {
-		const fixture = createFixture();
-		const laptop = new TestConnection('laptop');
-		const reconnected = new TestConnection('reconnected');
-		fixture.remote.set('Laptop', userLocal('env_1'), laptop);
+	test('rejects account changes before sending and before reporting success', async () => {
+		const { add, run, ui, inventory, sent } = createFixture();
+		add('Laptop');
+		ui.onConfirm = () => { inventory.accountKey = 'other'; };
+		const before = await run();
+		ui.reply = async () => { inventory.accountKey = 'account'; };
+		assert.deepStrictEqual([before, await run(), sent], ['failed', 'failed', ['Laptop']]);
+	});
 
-		fixture.inventory.enabled = false;
-		const unavailable = await fixture.run();
-		fixture.inventory.enabled = true;
-
-		// The connection is replaced while the user confirms.
-		fixture.dialogs.onConfirm = () => fixture.remote.set('Laptop', userLocal('env_1'), reconnected);
-		const stale = await fixture.run();
-		fixture.dialogs.onConfirm = () => { };
-
-		const twin = new TestConnection('twin');
-		fixture.remote.set('Laptop', userLocal('env_2'), twin);
-		const ambiguous = await fixture.run();
-
-		assert.deepStrictEqual({
-			outcomes: [unavailable, stale, ambiguous],
-			picks: fixture.picks,
-			tests: [laptop, reconnected, twin].map(connection => connection.tests),
-		}, {
-			outcomes: ['unavailable', 'failed', 'failed'],
-			picks: [['Laptop'], ['Laptop', 'Laptop']],
-			tests: [0, 0, 0],
-		});
+	test('failure and cancellation settle the progress callback without exposing errors or retrying', async () => {
+		const { add, run, ui, sent, messages } = createFixture();
+		add('Laptop');
+		ui.reply = async () => { throw new Error('env_1 /Users/someone/secret'); };
+		const failure = await run();
+		ui.cancel = true;
+		ui.reply = async token => {
+			await Promise.resolve();
+			CancellationToken.throwIfCanceled(token);
+		};
+		assert.deepStrictEqual([failure, await run(), ui.settled, sent, messages], ['failed', 'canceled', 2, ['Laptop', 'Laptop'], ['The relay test to \'Laptop\' failed: no matching reply arrived.']]);
 	});
 });

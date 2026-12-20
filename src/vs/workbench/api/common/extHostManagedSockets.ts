@@ -62,7 +62,7 @@ export class ExtHostManagedSockets implements IExtHostManagedSockets {
 		if (!factory) {
 			throw new Error('No managed socket factory registered');
 		}
-		return this._connect(factory);
+		return this._accept(factory, await factory.makeConnection());
 	}
 
 	async $openRemoteSocket(socketFactoryId: number): Promise<number> {
@@ -72,7 +72,8 @@ export class ExtHostManagedSockets implements IExtHostManagedSockets {
 		}
 
 		const id = (++this._remoteSocketIdCounter);
-		const socket = await this._connect(factory);
+		// Check ownership and publish the socket in the same turn, before the factory can change.
+		const socket = this._accept(factory, await factory.makeConnection());
 		const disposable = new DisposableStore();
 		const managedSocket = new ManagedSocket(id, socket, disposable);
 		this._managedRemoteSockets.set(id, managedSocket);
@@ -115,11 +116,8 @@ export class ExtHostManagedSockets implements IExtHostManagedSockets {
 		this._clearFactory();
 	}
 
-	private async _connect(factory: ManagedSocketFactory): Promise<vscode.ManagedMessagePassing> {
-		const socket = await factory.makeConnection();
+	private _accept(factory: ManagedSocketFactory, socket: vscode.ManagedMessagePassing): vscode.ManagedMessagePassing {
 		if (this._factory !== factory) {
-			// The factory was replaced or the service was disposed while connecting.
-			// Nobody can use the connection anymore, so release it.
 			endSocket(socket);
 			throw new Error(`Socket factory with id ${factory.socketFactoryId} is no longer active`);
 		}

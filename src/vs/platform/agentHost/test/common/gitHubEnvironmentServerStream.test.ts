@@ -4,15 +4,19 @@
  *--------------------------------------------------------------------------------------------*/
 
 import assert from 'assert';
-import { DeferredPromise } from '../../../../base/common/async.js';
+import { DeferredPromise, timeout } from '../../../../base/common/async.js';
 import { decodeBase64, encodeBase64, VSBuffer } from '../../../../base/common/buffer.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
 import type { IGitHubEnvironmentServerStream } from '../../common/agentService.js';
-import { gitHubEnvironmentFrameBytes, gitHubEnvironmentMaxStreams, type GitHubEnvironmentStreamFrame } from '../../common/gitHubEnvironmentServerProtocol.js';
+import { gitHubEnvironmentFrameBytes, gitHubEnvironmentMaxStreams, gitHubEnvironmentWindowBytes, type GitHubEnvironmentStreamFrame } from '../../common/gitHubEnvironmentServerProtocol.js';
 import { GitHubEnvironmentStreamPool } from '../../common/gitHubEnvironmentServerStream.js';
 
 function bytes(length: number, seed = 0): VSBuffer {
-	return VSBuffer.wrap(Uint8Array.from({ length }, (_, i) => (i * 17 + seed) % 251));
+	const data = VSBuffer.alloc(length);
+	for (let i = 0; i < length; i++) {
+		data.buffer[i] = (i * 17 + seed) % 251;
+	}
+	return data;
 }
 
 async function readAll(stream: IGitHubEnvironmentServerStream): Promise<VSBuffer> {
@@ -40,15 +44,14 @@ suite('GitHubEnvironmentStreamPool', () => {
 			const control = client.open(1);
 			const peerControl = host.open(1);
 			const peerBulk = host.open(2);
-			const payload = bytes(512 * 1024 + 1, 1);
+			const payload = bytes(4 * 1024 * 1024 + 1, 1);
 			const probe = bytes(windowBytes + 1, 2);
-			await Promise.all([
-				bulk.write(payload), control.write(probe),
-				peerBulk.write(VSBuffer.fromString('reply')), peerControl.write(VSBuffer.fromString('ok')),
-			]);
+			const writing = bulk.write(payload);
+			const probing = control.write(probe);
 			const ending = bulk.end();
 			const [received, reply, ok] = await Promise.all([
 				readAll(peerControl), readAll(bulk), readAll(control),
+				probing, peerBulk.write(VSBuffer.fromString('reply')), peerControl.write(VSBuffer.fromString('ok')),
 				control.end(), peerControl.end(), peerBulk.end(),
 			]);
 			const frames = sent.filter(frame => frame.kind === 'data');
@@ -63,7 +66,7 @@ suite('GitHubEnvironmentStreamPool', () => {
 				stalled: Array.from({ length: windowBytes / gitHubEnvironmentFrameBytes }, (_, i) => i * gitHubEnvironmentFrameBytes),
 				ended: false,
 			});
-			const [result] = await Promise.all([readAll(peerBulk), ending]);
+			const [result] = await Promise.all([readAll(peerBulk), writing, ending]);
 			assert.deepStrictEqual([result.buffer, client.has(2), host.has(2)], [payload.buffer, false, false]);
 		});
 
@@ -80,24 +83,31 @@ suite('GitHubEnvironmentStreamPool', () => {
 			await assert.rejects(stream.read());
 			assert.deepStrictEqual(sent, [{ kind: 'reset', stream: 1 }]);
 		});
-
-		test(`bounds queued and in-flight writes per stream and per pool at ${windowKiB} KiB`, async () => {
-			const pool = store.add(new GitHubEnvironmentStreamPool(() => { }, windowBytes));
-			const full = VSBuffer.wrap(new Uint8Array(1024 * 1024));
-			const extra = VSBuffer.fromString('x');
-			const first = pool.open(1);
-			await first.write(full);
-			pool.receive({ kind: 'credit', stream: 1, consumed: 1 });
-			await assert.rejects(first.write(extra), RangeError);
-			await Promise.all([2, 3, 4].map(id => pool.open(id).write(full)));
-			const next = pool.open(5);
-			await assert.rejects(next.write(extra), RangeError);
-			first.dispose();
-			first.dispose();
-			await next.write(full);
-			await assert.rejects(pool.open(6).write(extra), RangeError);
-		});
 	}
+
+	test('tiny writes stall before filling the relay publish queue, then resume on consumption', async () => {
+		let sent = 0;
+		const sender: GitHubEnvironmentStreamPool = store.add(new GitHubEnvironmentStreamPool(frame => {
+			if (frame.kind === 'data') {
+				sent++;
+			}
+			receiver.receive(frame);
+		}));
+		const receiver = store.add(new GitHubEnvironmentStreamPool(frame => sender.receive(frame)));
+		const source = sender.open(1);
+		const target = receiver.open(1);
+		const data = bytes(513);
+		const sending = (async () => {
+			for (let i = 0; i < data.byteLength; i++) {
+				await source.write(data.slice(i, i + 1));
+			}
+			await source.end();
+		})();
+		await timeout(0);
+		assert.ok(sent > 1 && sent < 512);
+		const [received] = await Promise.all([readAll(target), sending, target.end()]);
+		assert.deepStrictEqual(received.buffer, data.buffer);
+	});
 
 	test('pipelined write waits for consumption, not receipt, and a reset releases the producer', async () => {
 		const frames: GitHubEnvironmentStreamFrame[] = [];
@@ -107,7 +117,7 @@ suite('GitHubEnvironmentStreamPool', () => {
 				second.complete();
 			}
 		}, 4));
-		const stream = pool.openPipelined(1);
+		const stream = pool.open(1);
 		const writing = stream.write(VSBuffer.fromString('abcdefghij'));
 		await assert.rejects(stream.write(bytes(1)), /pending/);
 		pool.receive({ kind: 'credit', stream: 1, consumed: 4 });
@@ -135,7 +145,7 @@ suite('GitHubEnvironmentStreamPool', () => {
 		]]);
 	});
 
-	test('snapshots write buffers and drain boundaries across partial and repeated credit', async () => {
+	test('drain snapshots the submitted write and partial credit opens only the credited bytes', async () => {
 		const sent: [number, string][] = [];
 		const pool = store.add(new GitHubEnvironmentStreamPool(frame => {
 			if (frame.kind === 'data') {
@@ -143,17 +153,17 @@ suite('GitHubEnvironmentStreamPool', () => {
 			}
 		}, 3));
 		const stream = pool.open(1);
-		const data = VSBuffer.fromString('abcd');
-		const write = stream.write(data);
-		data.buffer.fill(0);
+		const write = stream.write(VSBuffer.fromString('abcd'));
 		const first = stream.drain();
-		await Promise.all([write, stream.write(VSBuffer.fromString('ef'))]);
+		await Promise.resolve();
+		pool.receive({ kind: 'credit', stream: 1, consumed: 1 });
+		pool.receive({ kind: 'credit', stream: 1, consumed: 1 });
+		await write;
+		const next = stream.write(VSBuffer.fromString('ef'));
 		const second = assert.rejects(stream.drain());
-		pool.receive({ kind: 'credit', stream: 1, consumed: 1 });
-		pool.receive({ kind: 'credit', stream: 1, consumed: 1 });
 		await Promise.resolve();
 		pool.receive({ kind: 'credit', stream: 1, consumed: 4 });
-		await first;
+		await Promise.all([first, next]);
 		stream.dispose();
 		await second;
 		assert.deepStrictEqual(sent, [[0, 'abc'], [3, 'd'], [4, 'ef']]);
@@ -192,13 +202,19 @@ suite('GitHubEnvironmentStreamPool', () => {
 		const invalid = [-1, 0, 1.5, 3, Number.NaN, Number.MAX_SAFE_INTEGER + 1];
 		for (const [i, consumed] of invalid.entries()) {
 			const stream = pool.open(i + 1);
-			await stream.write(VSBuffer.fromString('abcd'));
+			await stream.write(VSBuffer.fromString('ab'));
 			pool.receive({ kind: 'credit', stream: i + 1, consumed: 1 });
 			const pending = [assert.rejects(stream.read()), assert.rejects(stream.drain()), assert.rejects(stream.end())];
 			pool.receive({ kind: 'credit', stream: i + 1, consumed });
 			await Promise.all(pending);
 		}
 		assert.deepStrictEqual(sent.map(frame => frame.kind), invalid.flatMap(() => ['data', 'reset']));
+	});
+
+	test('rejects windows that are empty, fractional, not a number or above the protocol window', () => {
+		for (const windowBytes of [0, -1, 1.5, Number.NaN, gitHubEnvironmentWindowBytes + 1]) {
+			assert.throws(() => new GitHubEnvironmentStreamPool(() => { }, windowBytes), /Invalid stream window/);
+		}
 	});
 
 	test('bounds tiny frames and rejects duplicate, invalid and excess streams', async () => {
@@ -224,7 +240,7 @@ suite('GitHubEnvironmentStreamPool', () => {
 		const pending: Promise<void>[] = [];
 		for (const id of [1, 2, 3]) {
 			const stream = pool.open(id);
-			pending.push(stream.write(bytes(9)), assert.rejects(stream.read()), assert.rejects(stream.end()), assert.rejects(stream.write(bytes(1))));
+			pending.push(assert.rejects(stream.write(bytes(9))), assert.rejects(stream.read()), assert.rejects(stream.end()), assert.rejects(stream.write(bytes(1))));
 			if (id === 1) {
 				pool.reset(id);
 				stream.dispose();
@@ -248,7 +264,7 @@ suite('GitHubEnvironmentStreamPool', () => {
 			pool.dispose();
 		}, 8));
 		const streams = [1, 2, 3].map(id => pool.open(id));
-		await Promise.all(streams.flatMap(stream => [stream.write(bytes(9)), assert.rejects(stream.drain())]));
+		await Promise.all(streams.flatMap(stream => [assert.rejects(stream.write(bytes(9))), assert.rejects(stream.drain())]));
 		assert.deepStrictEqual(sent, [2]);
 	});
 });

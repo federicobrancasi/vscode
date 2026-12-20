@@ -11,7 +11,7 @@ import { Disposable, DisposableStore, MutableDisposable } from '../../../../base
 import { autorun, observableValue, type IObservable } from '../../../../base/common/observable.js';
 import { generateUuid } from '../../../../base/common/uuid.js';
 import type { ILogService } from '../../../log/common/log.js';
-import type { IMissionControlEditorAccess, MissionControlEditorAccessStatus } from '../../common/missionControlEditorAccess.js';
+import { gitHubEnvironmentAccessLifetime } from '../../common/gitHubEnvironmentServerProtocol.js';
 import type { IProtocolTransport } from '../../common/state/sessionTransport.js';
 import type { IGitHubEnvironmentServerGrant } from '../gitHubEnvironmentServerHost.js';
 import type { IMissionControlServerSession, MissionControlServerSupervisor } from './missionControlServerSupervisor.js';
@@ -26,6 +26,11 @@ export interface IMissionControlEditorProvider {
 	readonly supervisor: Pick<MissionControlServerSupervisor, 'start'>;
 	verifiedClient(transport: IProtocolTransport, registration: IMissionControlEditorRegistration): { readonly label: string } | undefined;
 }
+
+type MissionControlEditorAccessStatus =
+	| { readonly state: 'unavailable' | 'off' }
+	| { readonly state: 'armed' | 'starting' | 'active'; readonly expiresAt: number }
+	| { readonly state: 'pending'; readonly expiresAt: number; readonly requestId: string; readonly clientLabel: string };
 
 interface ITrial {
 	readonly registration: IMissionControlEditorRegistration;
@@ -42,14 +47,13 @@ interface ITrial {
 	startup?: Promise<IMissionControlServerSession>;
 }
 
-const lifetime = 15 * 60_000;
-
 /** One owner approval is scoped to one physical lane, not to a caller-supplied client ID. */
-export class MissionControlEditorAccess extends Disposable implements IMissionControlEditorAccess {
+export class MissionControlEditorAccess extends Disposable {
 	private readonly _grant = observableValue<IGitHubEnvironmentServerGrant | undefined>(this, undefined);
 	readonly grant: IObservable<IGitHubEnvironmentServerGrant | undefined> = this._grant;
 	private readonly _changed = this._register(new Emitter<MissionControlEditorAccessStatus>());
 	private readonly _lifetime = this._register(new MutableDisposable<DisposableStore>());
+	private readonly _serverExit = this._register(new MutableDisposable());
 	readonly onDidChange = this._changed.event;
 	private _status: MissionControlEditorAccessStatus = { state: 'unavailable' };
 	private _trial: ITrial | undefined;
@@ -77,7 +81,7 @@ export class MissionControlEditorAccess extends Disposable implements IMissionCo
 	}
 
 	private _idle(): void {
-		this._publish({ state: this._provider && this._registration.get() && !this._stopping && !this._store.isDisposed ? 'off' : 'unavailable' });
+		this._publish({ state: this._provider && this._registration.get() && !this._stopping && !this._serverExit.value && !this._store.isDisposed ? 'off' : 'unavailable' });
 	}
 
 	async getStatus(): Promise<MissionControlEditorAccessStatus> {
@@ -95,9 +99,9 @@ export class MissionControlEditorAccess extends Disposable implements IMissionCo
 			throw new Error('Temporary editor access is unavailable');
 		}
 		const store = this._lifetime.value = new DisposableStore();
-		const expiresAt = Date.now() + lifetime;
+		const expiresAt = Date.now() + gitHubEnvironmentAccessLifetime;
 		this._trial = { registration, expiresAt, store, decision: new DeferredPromise<boolean>() };
-		store.add(disposableTimeout(() => this._withdraw(), lifetime));
+		store.add(disposableTimeout(() => this._withdraw(), gitHubEnvironmentAccessLifetime));
 		this._publish({ state: 'armed', expiresAt });
 	}
 
@@ -176,8 +180,16 @@ export class MissionControlEditorAccess extends Disposable implements IMissionCo
 			check();
 			trial.startup = this._provider.supervisor.start(token);
 			const session = await trial.startup;
+			// Keep observing the owned process if Stop times out. Never launch a second one on an uncertain exit.
+			this._serverExit.value = session.onDidExit(() => {
+				this._serverExit.clear();
+				if (this._trial === trial) {
+					this._withdraw();
+				} else {
+					this._idle();
+				}
+			});
 			check();
-			trial.store.add(session.onDidExit(() => this._withdraw()));
 			this._grant.set({ owner: trial.registration.owner, expiresAt: trial.expiresAt, server: session.server }, undefined);
 			this._publish({ state: 'active', expiresAt: trial.expiresAt });
 			trial.decision.complete(true);
@@ -202,17 +214,20 @@ export class MissionControlEditorAccess extends Disposable implements IMissionCo
 			return this._stopping;
 		}
 		this._trial = undefined;
+		this._stopping = trial.startup?.then(session => session.stop(), () => { /* The startup caller reports this failure. */ });
 		this._grant.set(undefined, undefined);
 		trial.decision.complete(false);
 		this._lifetime.clear();
-		if (trial.startup) {
-			// A cancelled start can still return an owned child. Do not re-arm until it is gone.
-			this._stopping = trial.startup.then(session => session.stop(), () => { /* The startup caller reports this failure. */ });
-			this._idle();
-			await this._stopping;
-			this._stopping = undefined;
-		}
 		this._idle();
+		if (this._stopping) {
+			try {
+				await this._stopping;
+				this._serverExit.clear();
+			} finally {
+				this._stopping = undefined;
+				this._idle();
+			}
+		}
 	}
 
 	override dispose(): void {

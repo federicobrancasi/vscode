@@ -12,9 +12,8 @@ import { CancellationError } from '../../../../base/common/errors.js';
 import { Disposable, DisposableSet, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
 import { dirname, isAbsolute, normalize } from '../../../../base/common/path.js';
 import type { IGitHubEnvironmentServer, IGitHubEnvironmentServerStream } from '../../common/agentService.js';
+import { isGitHubEnvironmentServerToken } from '../../common/gitHubEnvironmentServerProtocol.js';
 
-/** The VS Code Server's own connection token format. */
-const connectionTokenPattern = /^[0-9A-Za-z_-]+$/;
 /** A pipe on the local machine only, never `\\server\pipe\...`. */
 const localPipePattern = /^\\\\\.\\pipe\\[\w.-]+$/;
 const maxPendingWriteBytes = 4 * 1024 * 1024;
@@ -46,12 +45,13 @@ export class MissionControlServerEndpoint extends Disposable implements IGitHubE
 	/**
 	 * @param socketPath A socket in a directory that only the current user can access, or `\\.\pipe\<name>` on Windows.
 	 * @param connectionToken The server's `--connection-token` value.
+	 * @param _verify Also checks the server before each connection, such as a named pipe's access and listening process.
 	 */
-	constructor(private readonly _socketPath: string, connectionToken: string) {
+	constructor(private readonly _socketPath: string, connectionToken: string, private readonly _verify?: (token: CancellationToken) => Promise<void>) {
 		if (typeof _socketPath !== 'string' || !isLocalServerPath(_socketPath)) {
 			throw new Error('Expected a private local VS Code Server socket or named pipe');
 		}
-		if (typeof connectionToken !== 'string' || !connectionTokenPattern.test(connectionToken)) {
+		if (!isGitHubEnvironmentServerToken(connectionToken)) {
 			throw new Error('Invalid VS Code Server connection token');
 		}
 		super();
@@ -62,6 +62,15 @@ export class MissionControlServerEndpoint extends Disposable implements IGitHubE
 		this._throwIfCancelled(token);
 		if (process.platform !== 'win32') {
 			await this._verifyPrivateSocket();
+			this._throwIfCancelled(token);
+		}
+		if (this._verify) {
+			const pending = new DisposableStore();
+			try {
+				await this._verify(CancellationToken.any([token, this._lifetime], pending));
+			} finally {
+				pending.dispose();
+			}
 			this._throwIfCancelled(token);
 		}
 		return this._connect(token);
@@ -102,7 +111,7 @@ export class MissionControlServerEndpoint extends Disposable implements IGitHubE
 					return;
 				}
 				// Attach the stream's listeners before any later socket event.
-				const stream = new MissionControlServerStream(socket, closed => this._streams.deleteAndLeak(closed));
+				const stream: MissionControlServerStream = new MissionControlServerStream(socket, () => this._streams.deleteAndLeak(stream));
 				this._streams.add(stream);
 				resolve(stream);
 			};
@@ -123,53 +132,48 @@ export class MissionControlServerEndpoint extends Disposable implements IGitHubE
 	}
 }
 
-interface IPendingOperation {
-	readonly settled: DeferredPromise<void>;
-	readonly bytes: number;
-}
-
-/** A pull stream over one server socket. Local disposal reads as EOF and fails unfinished writes. */
+/** A pull stream over one server socket, whose own state tracks buffered bytes and EOF. Local disposal reads as EOF and fails unfinished writes. */
 class MissionControlServerStream extends Disposable implements IGitHubEnvironmentServerStream {
-	private readonly _operations = new Set<IPendingOperation>();
-	private _last: DeferredPromise<void> | undefined;
-	private _reader: DeferredPromise<VSBuffer | undefined> | undefined;
-	private _pendingWriteBytes = 0;
-	private _readEnded = false;
+	private _reader: DeferredPromise<void> | undefined;
+	/** Socket writes complete in order, so the latest write or end covers all earlier ones. */
+	private _last: Promise<void> | undefined;
 	private _ending: Promise<void> | undefined;
 	private _failure: Error | undefined;
 
-	constructor(
-		private readonly _socket: Socket,
-		private readonly _onDidDispose: (stream: MissionControlServerStream) => void,
-	) {
+	constructor(private readonly _socket: Socket, onDidDispose: () => void) {
 		super();
-		_socket.on('readable', () => this._settleReader());
-		_socket.on('end', () => {
-			this._readEnded = true;
-			this._settleReader();
-		});
+		_socket.on('readable', () => this._reader?.complete());
+		_socket.once('end', () => this._reader?.complete());
 		_socket.on('error', error => this._fail(toSafeError('VS Code Server stream failed', error)));
 		_socket.on('close', () => {
 			if (!_socket.readableEnded || !_socket.writableFinished) {
 				this._fail(new Error('VS Code Server stream closed'));
 			}
 		});
+		this._register(toDisposable(() => {
+			_socket.destroy();
+			this._reader?.complete();
+			onDidDispose();
+		}));
 	}
 
-	read(): Promise<VSBuffer | undefined> {
-		if (this._reader) {
-			return Promise.reject(new Error('VS Code Server stream already has a pending read'));
-		}
-		try {
-			const data = this._poll();
-			if (data !== null) {
-				return Promise.resolve(data);
+	async read(): Promise<VSBuffer | undefined> {
+		while (!this._store.isDisposed && !this._socket.readableEnded) {
+			if (this._reader) {
+				throw new Error('VS Code Server stream already has a pending read');
 			}
-		} catch (error) {
-			return Promise.reject(error);
+			if (this._failure) {
+				throw this._failure;
+			}
+			const chunk: Buffer | null = this._socket.read();
+			if (chunk) {
+				return VSBuffer.wrap(chunk);
+			}
+			this._reader = new DeferredPromise<void>();
+			await this._reader.p;
+			this._reader = undefined;
 		}
-		this._reader = new DeferredPromise<VSBuffer | undefined>();
-		return this._reader.p;
+		return undefined;
 	}
 
 	write(data: VSBuffer): Promise<void> {
@@ -177,10 +181,11 @@ class MissionControlServerStream extends Disposable implements IGitHubEnvironmen
 		if (error) {
 			return Promise.reject(error);
 		}
-		if (this._pendingWriteBytes + data.byteLength > maxPendingWriteBytes) {
+		if (this._socket.writableLength + data.byteLength > maxPendingWriteBytes) {
 			return Promise.reject(new Error('VS Code Server stream write capacity exceeded'));
 		}
-		return this._start(data.byteLength, done => this._socket.write(data.buffer, done));
+		this._last = this._complete(done => this._socket.write(data.buffer, done));
+		return this._last;
 	}
 
 	async drain(): Promise<void> {
@@ -188,8 +193,7 @@ class MissionControlServerStream extends Disposable implements IGitHubEnvironmen
 		if (error) {
 			throw error;
 		}
-		// Socket writes complete in order, so the last one covers all earlier writes.
-		await this._last?.p;
+		await this._last;
 	}
 
 	end(): Promise<void> {
@@ -197,60 +201,22 @@ class MissionControlServerStream extends Disposable implements IGitHubEnvironmen
 		if (error) {
 			return Promise.reject(error);
 		}
-		this._ending ??= this._start(0, done => this._socket.end(done));
+		if (!this._ending) {
+			this._ending = this._last = this._complete(done => this._socket.end(done));
+		}
 		return this._ending;
 	}
 
-	/** Returns data, `undefined` at EOF, or `null` when nothing is buffered yet. */
-	private _poll(): VSBuffer | undefined | null {
-		if (this._store.isDisposed || this._readEnded) {
-			return undefined;
-		}
-		if (this._failure) {
-			throw this._failure;
-		}
-		const chunk: Buffer | null = this._socket.read();
-		return chunk ? VSBuffer.wrap(chunk) : null;
-	}
-
-	private _settleReader(): void {
-		const reader = this._reader;
-		if (!reader) {
-			return;
-		}
-		let data: VSBuffer | undefined | null;
-		try {
-			data = this._poll();
-		} catch (error) {
-			this._reader = undefined;
-			reader.error(error);
-			return;
-		}
-		if (data !== null) {
-			this._reader = undefined;
-			reader.complete(data);
-		}
-	}
-
-	private _start(bytes: number, begin: (done: (error?: Error | null) => void) => void): Promise<void> {
-		const operation: IPendingOperation = { settled: new DeferredPromise<void>(), bytes };
-		this._operations.add(operation);
-		this._pendingWriteBytes += bytes;
-		this._last = operation.settled;
-		begin(error => error ? this._fail(toSafeError('VS Code Server stream failed', error)) : this._finish(operation));
-		return operation.settled.p;
-	}
-
-	private _finish(operation: IPendingOperation, error?: Error): void {
-		// Node may still report success for a write that this stream already failed.
-		if (this._operations.delete(operation)) {
-			this._pendingWriteBytes -= operation.bytes;
-			if (error) {
-				operation.settled.error(error);
+	/** Node calls back every write and end once the socket is destroyed, but reports success for those it dropped. */
+	private _complete(begin: (done: (error?: Error | null) => void) => void): Promise<void> {
+		return new Promise((resolve, reject) => begin(error => {
+			const failure = this._closedError() ?? (error ? toSafeError('VS Code Server stream failed', error) : undefined);
+			if (failure) {
+				reject(failure);
 			} else {
-				operation.settled.complete();
+				resolve();
 			}
-		}
+		}));
 	}
 
 	private _closedError(): Error | undefined {
@@ -258,28 +224,10 @@ class MissionControlServerStream extends Disposable implements IGitHubEnvironmen
 	}
 
 	private _fail(error: Error): void {
-		if (this._failure || this._store.isDisposed) {
-			return;
+		if (!this._failure && !this._store.isDisposed) {
+			this._failure = error;
+			this._reader?.complete();
+			this._socket.destroy();
 		}
-		this._failure = error;
-		this._settleReader();
-		for (const operation of [...this._operations]) {
-			this._finish(operation, error);
-		}
-		this._socket.destroy();
-	}
-
-	override dispose(): void {
-		if (this._store.isDisposed) {
-			return;
-		}
-		super.dispose();
-		this._settleReader();
-		const error = new Error('VS Code Server stream closed');
-		for (const operation of [...this._operations]) {
-			this._finish(operation, error);
-		}
-		this._socket.destroy();
-		this._onDidDispose(this);
 	}
 }

@@ -5,8 +5,9 @@
 
 import assert from 'assert';
 import { promises as fs } from 'fs';
+import { createServer, type Socket } from 'net';
 import { homedir, tmpdir } from 'os';
-import { DeferredPromise } from '../../../../base/common/async.js';
+import { DeferredPromise, raceTimeout } from '../../../../base/common/async.js';
 import { VSBuffer } from '../../../../base/common/buffer.js';
 import { CancellationToken, CancellationTokenSource } from '../../../../base/common/cancellation.js';
 import { isCancellationError } from '../../../../base/common/errors.js';
@@ -35,10 +36,15 @@ const fixture = `
 	if (mode === 'exit') { process.exit(1); }
 	if (mode === 'shared') { fs.chmodSync(run, 0o710); }
 	if (mode === 'ignoreTerm') { process.on('SIGTERM', () => {}); }
+	if (mode === 'descendant') {
+		// Holds a connection to the test until it is gone.
+		require('node:child_process').spawn(process.execPath, ['-e', 'require("node:net").connect(process.argv[1]); setTimeout(() => {}, 10000)', path.resolve('descendant.sock')], { stdio: 'ignore' });
+	}
 	const isolated = (fs.statSync(run).mode & 0o077) === 0 && (fs.statSync(tokenFile).mode & 0o077) === 0
 		&& token && !process.argv.join(' ').includes(token) && !Object.values(process.env).includes(token)
 		&& process.env.HOME === path.join(run, 'home') && process.env.TMPDIR === run
 		&& option('server-data-dir') === path.join(run, 'server') && option('extensions-dir') === path.join(run, 'extensions')
+		&& process.argv.includes('--enable-remote-auto-shutdown') && option('reconnection-grace-time') === '900'
 		&& !Object.keys(process.env).some(name => /^(VSCODE_|GITHUB_|GH_|NODE_OPTIONS)/.test(name));
 	const server = http.createServer((request, response) => {
 		if (mode === 'exitDuringProbe' || request.url === '/exit') { process.exit(1); }
@@ -119,6 +125,27 @@ suite('MissionControlServerSupervisor', () => {
 			await fs.writeFile(join(root, 'mode'), mode);
 			await expectRefusal(supervisor());
 			await assert.rejects(fs.stat(await getRun()), notFound);
+		}
+	});
+
+	unixTest('stop ends the server\'s descendants, which the server would otherwise orphan', async function () {
+		this.timeout(10_000);
+		const connection = new DeferredPromise<Socket>();
+		const listener = createServer(socket => {
+			socket.on('error', () => { });
+			connection.complete(socket);
+		});
+		await new Promise<void>((resolve, reject) => listener.once('error', reject).listen(join(root, 'descendant.sock'), resolve));
+		try {
+			await fs.writeFile(join(root, 'mode'), 'descendant');
+			const session = store.add(await supervisor().start(CancellationToken.None));
+			const socket = await connection.p;
+			const gone = new Promise<boolean>(resolve => socket.once('close', () => resolve(true)));
+			await session.stop();
+			assert.strictEqual(await raceTimeout(gone, 5_000), true);
+		} finally {
+			connection.value?.destroy();
+			await new Promise(resolve => listener.close(resolve));
 		}
 	});
 

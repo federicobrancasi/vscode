@@ -3875,50 +3875,41 @@ suite('Mission Control WPS', () => {
 			});
 		});
 
-		test('reports one approved registration object and clears it on policy changes, failed check-ins, staleness and relay loss', async () => {
-			await withEnvironment([{}, { status: 401 }], async ({ service, clock, sockets, refreshPolicy, waitForCheckIns, waitForErrors, delayHeartbeat }) => {
-				const initial = service.approvedRegistration.get();
+		test('withdraws relay approval on policy changes, failed check-ins, staleness and relay loss', async () => {
+			await withEnvironment([{}, { status: 401 }], async ({ service, clock, sockets, attachments, refreshPolicy, waitForCheckIns, waitForErrors, delayHeartbeat }) => {
+				const owner = () => service.getApprovedRelayOwner(attachments[0].server);
+				const observed = [owner()];
 				refreshPolicy();
-				const duringPolicyChange = service.approvedRegistration.get();
+				observed.push(owner());
 				await waitForCheckIns(2);
-				const sameAfterPolicyChange = service.approvedRegistration.get() === initial;
+				observed.push(owner());
 				await clock.tickAsync(60_000);
 				await waitForErrors(1);
-				const afterFailedHeartbeat = service.approvedRegistration.get();
+				observed.push(owner());
 				await clock.tickAsync(60_000);
 				await waitForCheckIns(3);
-				const sameAfterRecovery = service.approvedRegistration.get() === initial;
+				observed.push(owner());
 				// A check-in that never completes cannot keep the last confirmation current.
 				const heartbeat = delayHeartbeat();
 				await clock.tickAsync(60_000);
 				await heartbeat.started;
 				await clock.tickAsync(119_999);
-				const sameBeforeLapse = service.approvedRegistration.get() === initial;
+				observed.push(owner());
 				await clock.tickAsync(1);
-				const afterLapse = service.approvedRegistration.get();
+				observed.push(owner());
 				await heartbeat.complete();
 				await waitForCheckIns(4);
-				const sameAfterConfirmation = service.approvedRegistration.get() === initial;
+				observed.push(owner());
 				sockets[0].emit('close', 1008);
-				const afterRelayLoss = service.approvedRegistration.get();
-				assert.deepStrictEqual({ initial, duringPolicyChange, sameAfterPolicyChange, afterFailedHeartbeat, sameAfterRecovery, sameBeforeLapse, afterLapse, sameAfterConfirmation, afterRelayLoss }, {
-					initial: { owner: '123', environmentId: 'environment' },
-					duringPolicyChange: undefined,
-					sameAfterPolicyChange: true,
-					afterFailedHeartbeat: undefined,
-					sameAfterRecovery: true,
-					sameBeforeLapse: true,
-					afterLapse: undefined,
-					sameAfterConfirmation: true,
-					afterRelayLoss: undefined,
-				});
+				observed.push(owner());
+				assert.deepStrictEqual(observed, ['123', undefined, '123', undefined, '123', '123', undefined, '123', undefined]);
 			});
 		});
 
 		test('a check-in in flight across a policy change cannot approve the registration again', async () => {
 			let blockPolicy: DeferredPromise<void> | undefined;
-			await withEnvironment([], async ({ service, clock, refreshPolicy, waitForCheckIns, delayHeartbeat }) => {
-				const initial = service.approvedRegistration.get();
+			await withEnvironment([], async ({ service, attachments, clock, refreshPolicy, waitForCheckIns, delayHeartbeat }) => {
+				const owner = () => service.getApprovedRelayOwner(attachments[0].server);
 				const heartbeat = delayHeartbeat();
 				await clock.tickAsync(60_000);
 				await heartbeat.started;
@@ -3927,28 +3918,25 @@ suite('Mission Control WPS', () => {
 				refreshPolicy();
 				await heartbeat.complete();
 				await waitForCheckIns(2);
-				const afterStaleCheckIn = service.approvedRegistration.get();
+				const afterStaleCheckIn = owner();
 				await blockPolicy.complete();
 				await waitForCheckIns(3);
-				assert.deepStrictEqual({ afterStaleCheckIn, sameAfterCurrentCheckIn: service.approvedRegistration.get() === initial }, {
-					afterStaleCheckIn: undefined, sameAfterCurrentCheckIn: true,
-				});
+				assert.deepStrictEqual([afterStaleCheckIn, owner()], [undefined, '123']);
 			}, undefined, false, { getRemoteControlPolicy: async () => { await blockPolicy?.p; return undefined; } });
 		});
 
-		test('replaces the approved registration on a credential change and withdraws it synchronously', async () => {
-			await withEnvironment([], async ({ service, options }) => {
-				const initial = service.approvedRegistration.get();
+		test('a credential change approves only the replacement listener and withdrawal is synchronous', async () => {
+			await withEnvironment([], async ({ service, options, attachments }) => {
+				const first = attachments[0].server;
+				const initial = service.getApprovedRelayOwner(first);
 				await service.configure({ ...options, credential: 'replacement-token' });
-				const replaced = service.approvedRegistration.get();
+				const replaced = service.getApprovedRelayOwner(first);
+				const current = service.getApprovedRelayOwner(attachments[1].server);
 				const withdrawing = service.configure(undefined, options.accountId);
-				const withdrawn = service.approvedRegistration.get();
+				const withdrawn = service.getApprovedRelayOwner(attachments[1].server);
 				await withdrawing;
-				assert.deepStrictEqual({ initial, replaced, newObject: replaced !== initial, withdrawn }, {
-					initial: { owner: '123', environmentId: 'environment' },
-					replaced: { owner: '123', environmentId: 'environment' },
-					newObject: true,
-					withdrawn: undefined,
+				assert.deepStrictEqual({ initial, replaced, current, withdrawn }, {
+					initial: '123', replaced: undefined, current: '123', withdrawn: undefined,
 				});
 			});
 		});
@@ -3962,10 +3950,8 @@ suite('Mission Control WPS', () => {
 			{ name: 'with an unknown policy mode', policy: { mode: 'future' }, organizations: undefined, approved: false },
 		]) {
 			test(`approves a live registration ${name} only when its policy positively allows sharing`, async () => {
-				await withEnvironment([], async ({ service }) => {
-					assert.deepStrictEqual({ enabled: service.isEnabled, registration: service.approvedRegistration.get() }, {
-						enabled: true, registration: approved ? { owner: '123', environmentId: 'environment' } : undefined,
-					});
+				await withEnvironment([], async ({ service, attachments }) => {
+					assert.strictEqual(service.getApprovedRelayOwner(attachments[0].server), approved ? '123' : undefined);
 				}, undefined, false, {
 					getRemoteControlPolicy: async () => policy,
 					getRemoteControlAuth: organizations ? async () => ({ organizations }) : undefined,
@@ -3974,7 +3960,7 @@ suite('Mission Control WPS', () => {
 		}
 	});
 
-	function createIdentityService(userData: string, computeIds: string[], names?: string[]): MissionControlEnvironment {
+	function createIdentityService(userData: string, computeIds: string[], names?: string[], onAttach?: (server: MissionControlProtocolServer) => void): MissionControlEnvironment {
 		const { key } = signingFixture();
 		return store.add(new MissionControlEnvironment({
 			userDataPath: userData,
@@ -3991,7 +3977,10 @@ suite('Mission Control WPS', () => {
 					webpubsub: { url: 'ws://127.0.0.1/fake', access_token: 'fake-token', subprotocol: 'json.reliable.webpubsub.azure.v1', groups: { control: `${prefix}.control` } },
 				});
 			},
-			attach: () => ({ dispose() { } }),
+			attach: server => {
+				onAttach?.(server);
+				return { dispose() { } };
+			},
 			onError: error => { throw error; },
 			socketFactory: () => {
 				const socket = new FakeWpsSocket();
@@ -4036,9 +4025,11 @@ suite('Mission Control WPS', () => {
 	test('never approves a loopback test registration, which skips remote-control policy', async () => {
 		const path = await mkdtemp(join(process.cwd(), '.build', 'mission-control-local-approval-'));
 		try {
-			const service = createIdentityService(path, []);
+			let relay: MissionControlProtocolServer | undefined;
+			const service = createIdentityService(path, [], undefined, server => { relay = server; });
 			await service.configure({ baseUrl: 'http://127.0.0.1:9999/', accountId: 'owner', credential: 'fake-token', roots: [path] });
-			assert.deepStrictEqual({ local: service.isLocalTestRegistration, registration: service.approvedRegistration.get() }, { local: true, registration: undefined });
+			assert.ok(relay);
+			assert.strictEqual(service.getApprovedRelayOwner(relay), undefined);
 			service.dispose();
 		} finally {
 			await rm(path, { recursive: true });

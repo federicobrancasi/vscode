@@ -108,7 +108,8 @@ async function check(run: string, options: IConnectionOptions, pid: number, stor
 	const files = store.add(new DiskFileSystemProviderClient(management.client.getChannel(REMOTE_FILE_SYSTEM_CHANNEL_NAME), { pathCaseSensitive: process.platform === 'linux' }));
 	const path = join(run, 'round trip.bin');
 	const resource = URI.file(path).with({ scheme: Schemas.vscodeRemote, authority });
-	const payload = randomBytes(1024 * 1024 + 1);
+	// Exceed the managed writer's queue budget with one legitimate protocol message.
+	const payload = randomBytes(5 * 1024 * 1024 + 1);
 	await files.writeFile(resource, payload, { create: true, overwrite: false, unlock: false, atomic: false });
 	assert.ok(payload.equals(await readFile(path)), 'Host readback mismatch');
 	const reply = randomBytes(payload.length);
@@ -165,10 +166,10 @@ async function runSupervised(run: string) {
 		assert.ok(session);
 		const exited = Event.toPromise(session.onDidExit, store);
 		assert.ok(await raceTimeout(check(run, options, session.pid, store).then(() => true), 120_000), 'Timed out checking the supervised server');
-		await owner.stopMissionControlEditorAccess();
+		await owner.stop();
 		await exited;
 		await client.ping();
-		assert.equal((await owner.getMissionControlEditorAccessStatus()).state, 'off');
+		assert.equal((await owner.getStatus()).state, 'off');
 		console.log('Owner Stop terminated the supervised server and preserved the chat connection');
 	} finally {
 		store.dispose();
@@ -227,7 +228,7 @@ async function runServer(run: string) {
 				assert.ok(child.pid);
 				const { options, owner, client } = await connect(store, testEndpoint(store.add(new MissionControlServerEndpoint(socket, token))));
 				await check(run, options, child.pid, store, { launched: launched.p, exited: exited.p });
-				await owner.stopMissionControlEditorAccess();
+				await owner.stop();
 				await client.ping();
 				return true;
 			}),

@@ -12,7 +12,6 @@ import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, type Page } from 'playwright-core';
-import { VSBuffer } from '../../../src/vs/base/common/buffer.js';
 import { DisposableStore } from '../../../src/vs/base/common/lifecycle.js';
 import { createEndpoint } from './endpoint.mjs';
 import { verifyEditor } from './editorWorkflow.mts';
@@ -97,19 +96,14 @@ try {
 	// Each editor has an independent fixture endpoint, never a shared server route.
 	const endpoints = new Map<Page, ReturnType<typeof createEndpoint>>();
 	endpoints.set(page, createEndpoint(resources));
-	await context.exposeBinding('ghenvFixture', async ({ frame, page: caller }, command: string, id?: number | string, data?: string) => {
+	await context.exposeBinding('ghenvFixture', ({ frame, page: caller }, command: string, data?: string) => {
 		const current = new URL(frame.url());
 		const call = endpoints.get(caller);
 		assert.ok(call && frame === caller.mainFrame() && current.origin === origin && current.pathname === new URL(url).pathname);
-		if (command === 'info' || command === 'bootstrap') {
+		if (command === 'bootstrap') {
 			log('browser worker requested fixture');
 		}
-		if (command === 'write') {
-			assert.ok(typeof id === 'number' && typeof data === 'string');
-			return call(command, [id, VSBuffer.wrap(Buffer.from(data, 'base64'))]);
-		}
-		const result = await call(command, id);
-		return result instanceof VSBuffer ? Buffer.from(result.buffer).toString('base64') : result;
+		return call(command, data);
 	});
 	page.on('pageerror', error => log(`page error: ${error.name}`));
 	page.on('response', response => {
@@ -155,9 +149,11 @@ try {
 		await page.keyboard.press('Escape');
 		log('Granted trust to the scratch project');
 		assert.equal(await waitForProbe(secondPid), initialPid, 'Closing the other tab interrupted the original workspace host');
-		await page.reload({ waitUntil: 'commit' });
-		resources.clear();
-		endpoints.set(page, createEndpoint(resources));
+		const nextDocument = page.waitForEvent('framenavigated', frame => frame === page.mainFrame()).then(() => {
+			resources.clear();
+			endpoints.set(page, createEndpoint(resources));
+		});
+		await Promise.all([nextDocument, page.reload({ waitUntil: 'commit' })]);
 		await closedFile(page).waitFor({ timeout: 90000 });
 		const reloadedPid = await waitForProbe(initialPid, secondPid);
 		log(`Fresh workspace host ${reloadedPid} after reload`);

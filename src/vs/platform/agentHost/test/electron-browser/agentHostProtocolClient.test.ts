@@ -7,7 +7,7 @@ import assert from 'assert';
 import { agentHostConnectionKinds } from '../common/testAgentHostResourceUriMappers.js';
 import { LoadClientCertificatesExtensionMethod, type IAgentHostClientCertificatesProvider } from '../../common/clientCertificatesProtocol.js';
 import sinon from 'sinon';
-import { CancelablePromise, DeferredPromise, raceTimeout, timeout } from '../../../../base/common/async.js';
+import { CancelablePromise, DeferredPromise, disposableTimeout, raceTimeout, timeout } from '../../../../base/common/async.js';
 import { CancellationToken, CancellationTokenSource } from '../../../../base/common/cancellation.js';
 import { encodeBase64, VSBuffer } from '../../../../base/common/buffer.js';
 import { CancellationError, errorHandler, getErrorCode, setUnexpectedErrorHandler, transformErrorForSerialization, transformErrorFromSerialization } from '../../../../base/common/errors.js';
@@ -129,6 +129,7 @@ import type { DispatchActionParams, Implementation } from '../../common/state/pr
 import { agentsWindowAgentHostClientInfo, editorWindowAgentHostClientInfo } from '../../common/agentHostClientInfo.js';
 import { AgentHostChatUrisCapabilityMetaKey, AgentHostSessionUrisCapabilityMetaKey } from '../../common/meta/agentHostSessionUrisMeta.js';
 import { AgentHostClientConnectionKind } from '../../common/agentHostTelemetry.js';
+import { GitHubEnvironmentServerClient } from '../../browser/gitHubEnvironmentServerClient.js';
 import { gitHubEnvironmentRelayTestMethod, gitHubEnvironmentServerMethod, readGitHubEnvironmentRelayTestFrame, readGitHubEnvironmentServerFrame } from '../../common/gitHubEnvironmentServerProtocol.js';
 import { GitHubEnvironmentServerCapabilityMetaKey } from '../../common/meta/gitHubEnvironmentServerMeta.js';
 import { DEFAULT_RECONNECT_POLICY, type IRemoteAgentHostReconnectPolicy } from '../../common/reconnectPolicy.js';
@@ -204,8 +205,13 @@ function isPingRequest(msg: ProtocolTransportMessage): msg is JsonRpcRequest & {
 	return hasKey(msg, { method: true, id: true }) && msg.method === 'ping';
 }
 
-function sentGitHubEnvironmentRelayTestFrames(transport: TestProtocolTransport): ProtocolTransportMessage[] {
-	return transport.sentMessages.filter(message => hasKey(message, { method: true }) && message.method === gitHubEnvironmentRelayTestMethod);
+function relayTestPings(transport: TestProtocolTransport) {
+	return transport.sentMessages.filter(message => hasKey(message, { method: true }) && message.method === gitHubEnvironmentRelayTestMethod).map(message => {
+		assert.ok(hasKey(message, { params: true }));
+		const frame = readGitHubEnvironmentRelayTestFrame(message.params);
+		assert.ok(frame?.kind === 'ping' && isUUID(frame.nonce));
+		return frame.nonce;
+	});
 }
 
 /**
@@ -2396,6 +2402,19 @@ suite('AgentHostProtocolClient', () => {
 	});
 
 	suite('GitHub Environment server admission', () => {
+		test('waiting for owner approval does not consume the stream opening deadline', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
+			const client = disposables.add(new GitHubEnvironmentServerClient(frame => {
+				if (frame.kind === 'bind') {
+					disposables.add(disposableTimeout(() => client.receive({
+						kind: 'bound', binding: frame.binding, connectionToken: 'test', expiresAt: Date.now() + 60_000,
+					}), 31_000));
+				}
+			}));
+			await client.bind(CancellationToken.None);
+			assert.ok(client.server.get());
+			client.dispose();
+		}));
+
 		function createTrustedClient(kind: AgentHostClientConnectionKind) {
 			const transport = disposables.add(new TestProtocolTransport(kind));
 			const workspaceTrust = createWorkspaceTrustServices();
@@ -2460,14 +2479,6 @@ suite('AgentHostProtocolClient', () => {
 			return createClient(disposables.add(new TestProtocolTransport(kind)));
 		}
 
-		function sentNonce(transport: TestProtocolTransport): string {
-			const message = sentGitHubEnvironmentRelayTestFrames(transport).at(-1);
-			assert.ok(message && hasKey(message, { params: true }));
-			const frame = readGitHubEnvironmentRelayTestFrame(message.params);
-			assert.ok(frame?.kind === 'ping' && isUUID(frame.nonce));
-			return frame.nonce;
-		}
-
 		function reply(transport: TestProtocolTransport, params: unknown): void {
 			transport.fireExtensionNotification({ jsonrpc: '2.0', method: gitHubEnvironmentRelayTestMethod, params });
 		}
@@ -2477,7 +2488,7 @@ suite('AgentHostProtocolClient', () => {
 			await connectClient(client, transport);
 			let completed = false;
 			const running = client.testGitHubEnvironmentRelay(CancellationToken.None).then(() => { completed = true; });
-			const nonce = sentNonce(transport);
+			const [nonce] = relayTestPings(transport);
 			await assert.rejects(client.testGitHubEnvironmentRelay(CancellationToken.None), /already running/);
 			const ordinary = client.ping();
 			const ping = transport.sentMessages.findLast(isPingRequest);
@@ -2491,10 +2502,7 @@ suite('AgentHostProtocolClient', () => {
 			const completedEarly = completed;
 			reply(transport, { kind: 'pong', nonce });
 			await running;
-			assert.deepStrictEqual({ completedEarly, frames: sentGitHubEnvironmentRelayTestFrames(transport) }, {
-				completedEarly: false,
-				frames: [{ jsonrpc: '2.0', method: gitHubEnvironmentRelayTestMethod, params: { kind: 'ping', nonce } }],
-			});
+			assert.deepStrictEqual({ completedEarly, sent: relayTestPings(transport) }, { completedEarly: false, sent: [nonce] });
 		});
 
 		test('refuses direct, other relay, passive and unconnected lanes without sending a frame', async () => {
@@ -2505,38 +2513,32 @@ suite('AgentHostProtocolClient', () => {
 				[AgentHostClientConnectionKind.MissionControl, true, true],
 				[AgentHostClientConnectionKind.MissionControl, false, false],
 			] as const;
-			const outcomes: { error: string | undefined; sent: number }[] = [];
 			for (const [kind, passive, connect] of lanes) {
 				const { client, transport } = createLaneClient(kind);
 				if (connect) {
 					await connectClient(client, transport, { 'copilot.passive': passive });
 				}
-				const error = await client.testGitHubEnvironmentRelay(CancellationToken.None).then(() => undefined, (error: Error) => error.message);
-				outcomes.push({ error, sent: sentGitHubEnvironmentRelayTestFrames(transport).length });
+				await assert.rejects(client.testGitHubEnvironmentRelay(CancellationToken.None), /writable Mission Control relay/);
+				assert.deepStrictEqual(relayTestPings(transport), []);
 			}
-			assert.deepStrictEqual(outcomes, lanes.map(() => ({ error: 'The GitHub Environment relay test needs a connected, writable Mission Control relay', sent: 0 })));
 		});
 
 		test('gives up after 10 seconds without the pong, and its nonce cannot complete a later test', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
 			const { client, transport } = createLaneClient(AgentHostClientConnectionKind.MissionControl);
 			await connectClient(client, transport);
 			const started = Date.now();
-			const timedOut = await client.testGitHubEnvironmentRelay(CancellationToken.None).then(() => undefined, (error: Error) => `${Date.now() - started}ms: ${error.message}`);
-			const stale = sentNonce(transport);
+			await assert.rejects(client.testGitHubEnvironmentRelay(CancellationToken.None), /within 10 seconds/);
+			const elapsed = Date.now() - started;
 			let completed = false;
 			const next = client.testGitHubEnvironmentRelay(CancellationToken.None).then(() => { completed = true; });
-			const nonce = sentNonce(transport);
+			const [stale, nonce] = relayTestPings(transport);
 			reply(transport, { kind: 'pong', nonce: stale });
 			await flushMicrotasks();
 			const completedByStale = completed;
 			reply(transport, { kind: 'pong', nonce });
 			await next;
 			client.dispose();
-			assert.deepStrictEqual({ timedOut, completedByStale, fresh: nonce !== stale }, {
-				timedOut: '10000ms: The Mission Control relay did not answer the GitHub Environment relay test within 10 seconds',
-				completedByStale: false,
-				fresh: true,
-			});
+			assert.deepStrictEqual({ elapsed, completedByStale, fresh: nonce !== stale }, { elapsed: 10_000, completedByStale: false, fresh: true });
 		}));
 
 		test('cancellation, transport loss and disposal end a pending test, even if its pong follows', async () => {
@@ -2546,7 +2548,7 @@ suite('AgentHostProtocolClient', () => {
 				await connectClient(client, transport);
 				const cancellation = disposables.add(new CancellationTokenSource());
 				const pending = client.testGitHubEnvironmentRelay(cancellation.token).then(() => 'completed', (error: Error) => error instanceof CancellationError ? 'cancelled' : error.message);
-				const nonce = sentNonce(transport);
+				const [nonce] = relayTestPings(transport);
 				if (end === 'cancel') {
 					cancellation.cancel();
 				} else if (end === 'transportLoss') {
@@ -6645,6 +6647,20 @@ suite('AgentHostProtocolClient', () => {
 			return { client, transport, root };
 		}
 
+		test('GitHub Environment relay test rejects a late pong after authentication expires', async () => {
+			const { client, transport } = await createExpiringRelayClient(AgentHostClientConnectionKind.MissionControl);
+			const pending = client.testGitHubEnvironmentRelay(CancellationToken.None);
+			const [nonce] = relayTestPings(transport);
+			transport.fireMessage({
+				jsonrpc: '2.0', method: 'auth/required',
+				params: { channel: ROOT_STATE_URI, resource: { resource: 'https://api.github.com' }, reason: AuthRequiredReason.Expired },
+			});
+			transport.fireExtensionNotification({ jsonrpc: '2.0', method: gitHubEnvironmentRelayTestMethod, params: { kind: 'pong', nonce } });
+			await assert.rejects(pending, CancellationError);
+			await assert.rejects(client.testGitHubEnvironmentRelay(CancellationToken.None));
+			assert.deepStrictEqual(relayTestPings(transport), [nonce]);
+		});
+
 		for (const connectionKind of [AgentHostClientConnectionKind.WebPubSub, AgentHostClientConnectionKind.MissionControl]) {
 			test(`${connectionKind} restores open sessions, chats and filesystem watches despite duplicate expiry during restoration`, async () => {
 				const { client, transport, root } = await createExpiringRelayClient(connectionKind);
@@ -7109,7 +7125,7 @@ suite('AgentHostProtocolClient', () => {
 			const reconnect = await waitForRequest(replacement, 'reconnect');
 			replacement.fireMessage({ jsonrpc: '2.0', id: reconnect.id, result: { type: ReconnectResultType.Replay, actions: [], missing: [] } });
 			await waitForConnectedWithin(client);
-			assert.deepStrictEqual({ inFlight: await inFlight, duringReconnect, sent: transports.map(transport => sentGitHubEnvironmentRelayTestFrames(transport).length) }, {
+			assert.deepStrictEqual({ inFlight: await inFlight, duringReconnect, sent: transports.map(transport => relayTestPings(transport).length) }, {
 				inFlight: 'Transport lost (reconnecting): test.example:1234',
 				duringReconnect: 'The GitHub Environment relay test needs a connected, writable Mission Control relay',
 				sent: [1, 0],
