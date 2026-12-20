@@ -41,7 +41,7 @@ import { AgentHostChannelSubscription, agentHostStateChannelPolicy, agentHostSta
 import { countsAgainstWindow } from '../common/state/protocol/window-exempt.generated.js';
 import { AgentHostChannelError, AgentHostChannelErrorCode, reportAgentHostChannelFailure } from '../common/agentHostChannelTelemetry.js';
 import { AgentHostTcpBudget, AgentHostTcpConnection, agentHostTcpReceiveLimits, type IAgentHostTcpConnection } from '../common/agentHostTcpConnection.js';
-import { gitHubEnvironmentServerMethod, type GitHubEnvironmentServerFrame } from '../common/gitHubEnvironmentServerProtocol.js';
+import { gitHubEnvironmentRelayTestMethod, gitHubEnvironmentServerMethod, readGitHubEnvironmentRelayTestFrame, type GitHubEnvironmentRelayTestFrame, type GitHubEnvironmentServerFrame } from '../common/gitHubEnvironmentServerProtocol.js';
 import { supportsGitHubEnvironmentServer } from '../common/meta/gitHubEnvironmentServerMeta.js';
 import { GitHubEnvironmentServerClient } from './gitHubEnvironmentServerClient.js';
 import { LoadClientCertificatesExtensionMethod, type IAgentHostClientCertificatesProvider } from '../common/clientCertificatesProtocol.js';
@@ -209,6 +209,7 @@ function isConnectionClosedError(error: unknown): boolean {
 
 interface IRemoteAgentHostExtensionNotificationMap {
 	[gitHubEnvironmentServerMethod]: { params: GitHubEnvironmentServerFrame };
+	[gitHubEnvironmentRelayTestMethod]: { params: GitHubEnvironmentRelayTestFrame };
 	'setClientManagedSettingsPermissions': { params: { permissions: IAgentHostManagedSettingsPermissions } };
 	[ClientForwardingDataNotification]: { params: { connection: number; data: string } };
 	[ClientForwardingCloseNotification]: { params: { connection: number } };
@@ -286,6 +287,8 @@ type ClientState =
 
 /** Optional configuration for an {@link AgentHostProtocolClient}. */
 export interface IAgentHostProtocolClientOptions {
+	/** Independently trusted transport for editor access. Only the isolated local service supplies this for v1. */
+	readonly trustedEditorTransport?: IProtocolTransport;
 	/** Maps client and host resource identities for non-local connections. */
 	readonly resourceUris?: IAgentHostResourceUriMapper;
 	/** Seals relay credentials only after independently authenticating the requested recipient key. */
@@ -410,6 +413,9 @@ export class AgentHostProtocolClient extends Disposable implements IAgentConnect
 	}>();
 	private readonly _tcpBudget = new AgentHostTcpBudget();
 	private readonly _environmentServer = this._register(new MutableDisposable<GitHubEnvironmentServerClient>());
+	/** The single pending manual relay round trip, answered only on the transport that carried its ping. */
+	private _gitHubEnvironmentRelayTest: { readonly nonce: string; readonly transport: IProtocolTransport; readonly reply: DeferredPromise<void> } | undefined;
+	private readonly _trustedEditorTransport: IProtocolTransport | undefined;
 	private readonly _channelScheduler = this._register(new MutableDisposable<AgentHostChannelScheduler>());
 	private _mcpAuthenticationHandler: ((request: IAgentHostMcpAuthenticationRequest) => Promise<boolean>) | undefined;
 	private readonly _recentFoldersProviders = new Set<() => readonly URI[]>();
@@ -715,6 +721,7 @@ export class AgentHostProtocolClient extends Disposable implements IAgentConnect
 			this._register(options.onDidResume(() => this._resumeReconnectDeadline()));
 		}
 		this._clientInfo = options?.clientInfo;
+		this._trustedEditorTransport = options?.trustedEditorTransport;
 		this._reconnectPolicy = options?.reconnectPolicy ?? DEFAULT_RECONNECT_POLICY;
 		this._prepareReconnect = options?.prepareReconnect;
 		this._prepareAuthentication = options?.prepareAuthentication;
@@ -3955,6 +3962,14 @@ export class AgentHostProtocolClient extends Disposable implements IAgentConnect
 			this._environmentServer.value?.receive(notification.params);
 			return;
 		}
+		if (notification.method === gitHubEnvironmentRelayTestMethod) {
+			const test = this._gitHubEnvironmentRelayTest;
+			const frame = readGitHubEnvironmentRelayTestFrame(notification.params);
+			if (test && frame?.kind === 'pong' && frame.nonce === test.nonce && this._transport === test.transport && this._state.kind === AgentHostClientState.Connected) {
+				test.reply.complete();
+			}
+			return;
+		}
 		const msg = notification as AhpNotification;
 		if (notification.method === ClientForwardingDataNotification) {
 			const { content } = clientForwardingDataParamsValidator.validate(notification.params);
@@ -4500,7 +4515,7 @@ export class AgentHostProtocolClient extends Disposable implements IAgentConnect
 
 	async acquireGitHubEnvironmentServer(lifetime: CancellationToken) {
 		CancellationToken.throwIfCanceled(lifetime);
-		if (this.clientConnectionKind !== AgentHostClientConnectionKind.MissionControl || this._state.kind !== AgentHostClientState.Connected
+		if (this._transport !== this._trustedEditorTransport || this.clientConnectionKind !== AgentHostClientConnectionKind.MissionControl || this._state.kind !== AgentHostClientState.Connected
 			|| isPassiveRelayConnection(this._authenticationHandshake) || !supportsGitHubEnvironmentServer(this._authenticationHandshake?._meta)) {
 			return undefined;
 		}
@@ -4517,6 +4532,36 @@ export class AgentHostProtocolClient extends Disposable implements IAgentConnect
 		} catch (error) {
 			binding.dispose();
 			throw error;
+		}
+	}
+
+	/**
+	 * Sends one manual relay test ping over this connected, writable Mission Control relay, and resolves only when the
+	 * host answers with the matching pong on the same transport. Rejects when the connection is not such a relay, when
+	 * another test is pending, after 10 seconds without that answer, or when `token`, the transport or this client ends
+	 * first. The ping is never queued for, or replayed after, a reconnect.
+	 */
+	async testGitHubEnvironmentRelay(token: CancellationToken): Promise<void> {
+		CancellationToken.throwIfCanceled(token);
+		if (this.clientConnectionKind !== AgentHostClientConnectionKind.MissionControl || this._state.kind !== AgentHostClientState.Connected || isPassiveRelayConnection(this._authenticationHandshake)) {
+			throw new Error('The GitHub Environment relay test needs a connected, writable Mission Control relay');
+		}
+		if (this._gitHubEnvironmentRelayTest) {
+			throw new Error('A GitHub Environment relay test is already running on this connection');
+		}
+		const test = { nonce: generateUuid(), transport: this._transport, reply: new DeferredPromise<void>() };
+		this._gitHubEnvironmentRelayTest = test;
+		const store = new DisposableStore();
+		try {
+			this._sendExtensionNotification(gitHubEnvironmentRelayTestMethod, { kind: 'ping', nonce: test.nonce });
+			store.add(disposableTimeout(() => test.reply.error(new Error('The Mission Control relay did not answer the GitHub Environment relay test within 10 seconds')), 10_000));
+			store.add(token.onCancellationRequested(() => test.reply.error(new CancellationError())));
+			await this._raceClose(test.reply.p, test.transport);
+		} finally {
+			store.dispose();
+			if (this._gitHubEnvironmentRelayTest === test) {
+				this._gitHubEnvironmentRelayTest = undefined;
+			}
 		}
 	}
 

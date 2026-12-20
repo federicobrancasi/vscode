@@ -4,13 +4,14 @@
  *--------------------------------------------------------------------------------------------*/
 
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
 import { DeferredPromise, raceTimeout } from '../../../src/vs/base/common/async.js';
 import { CancellationToken } from '../../../src/vs/base/common/cancellation.js';
 import { Event } from '../../../src/vs/base/common/event.js';
@@ -25,6 +26,7 @@ import { cloudSandboxAddress } from '../../../src/vs/platform/agentHost/common/c
 import type { IMissionControlEnvironmentService } from '../../../src/vs/platform/agentHost/common/missionControlEnvironment.js';
 import { RemoteAgentHostEntryType, type IRemoteAgentHostService } from '../../../src/vs/platform/agentHost/common/remoteAgentHostService.js';
 import { MissionControlServerEndpoint } from '../../../src/vs/platform/agentHost/node/missionControl/missionControlServerEndpoint.js';
+import { MissionControlServerSupervisor, type IMissionControlServerSession } from '../../../src/vs/platform/agentHost/node/missionControl/missionControlServerSupervisor.js';
 import { DiskFileSystemProviderClient } from '../../../src/vs/platform/files/common/diskFileSystemProviderClient.js';
 import { NullLogService } from '../../../src/vs/platform/log/common/log.js';
 import product from '../../../src/vs/platform/product/common/product.js';
@@ -43,19 +45,19 @@ import { RemoteExtensionEnvironmentChannelClient } from '../../../src/vs/workben
 import { REMOTE_FILE_SYSTEM_CHANNEL_NAME } from '../../../src/vs/workbench/services/remote/common/remoteFileSystemProviderClient.js';
 import { createProtocolClient, installProtocolServer } from './protocol.mjs';
 import { createTestRelay } from './service.mjs';
+import { armTestOwner, testEndpoint, testOwner } from './owner.mjs';
 
 const root = resolve(import.meta.dirname, '../../..');
 const id = 'env_fixture';
 const authority = `ghenv+${Buffer.from(id).toString('hex')}`;
 
-async function connect(store: DisposableStore, endpoint: MissionControlServerEndpoint) {
+async function connect(store: DisposableStore, supervisor: Pick<MissionControlServerSupervisor, 'start'>) {
 	const relay = await createTestRelay(store);
-	installProtocolServer(store, relay.server, {
-		scopedRelayCredentials: true,
-		gitHubEnvironmentServer: constObservable({ owner: '123', expiresAt: Date.now() + 120_000, server: endpoint })
-	});
+	const { access, owner } = testOwner(store, relay, supervisor);
+	installProtocolServer(store, relay.server, { scopedRelayCredentials: true, gitHubEnvironmentServer: access });
 	const logService = new NullLogService();
-	const client = createProtocolClient(store, new WebPubSubRelayTransport(relay.options, logService), relay.options.clientId);
+	const transport = new WebPubSubRelayTransport(relay.options, logService);
+	const client = createProtocolClient(store, transport, { clientId: relay.options.clientId, trustedEditorTransport: transport });
 	const address = cloudSandboxAddress(id);
 	const resolver = store.add(new MainThreadGitHubEnvironmentResolver(
 		upcastPartial<IExtHostContext>({ extensionHostKind: ExtensionHostKind.LocalProcess }),
@@ -69,6 +71,8 @@ async function connect(store: DisposableStore, endpoint: MissionControlServerEnd
 				assert.equal(selected, id);
 				await client.connect();
 				await relay.authenticate(client);
+				await client.ping();
+				await armTestOwner(store, owner);
 			}
 		}),
 		upcastPartial<IRemoteAgentHostService>({
@@ -78,7 +82,7 @@ async function connect(store: DisposableStore, endpoint: MissionControlServerEnd
 		})
 	));
 	const resolved = await resolveGitHubEnvironment(resolver, authority, CancellationToken.None);
-	assert.ok(resolved.connectionToken && resolved.connectionToken === endpoint.connectionToken, 'Expected the test server binding');
+	assert.ok(resolved.connectionToken && resolved.connectionToken === access.grant.get()?.server.connectionToken, 'Expected the test server binding');
 	const connectTo = new ManagedRemoteConnection(1);
 	const remoteSocketFactoryService = new RemoteSocketFactoryService();
 	store.add(remoteSocketFactoryService.register(connectTo.type, {
@@ -89,14 +93,14 @@ async function connect(store: DisposableStore, endpoint: MissionControlServerEnd
 		addressProvider: { getAddress: async () => ({ connectTo, connectionToken: resolved.connectionToken }) },
 		commit: product.commit, quality: product.quality, remoteSocketFactoryService, signService: new SignService(), logService, ipcLogger: null
 	};
-	return options;
+	return { options, owner, client };
 }
 
-async function check(run: string, socket: string, token: string, pid: number, launched: Promise<number>, exited: Promise<number>, store: DisposableStore) {
-	const options = await connect(store, store.add(new MissionControlServerEndpoint(socket, token)));
+async function check(run: string, options: IConnectionOptions, pid: number, store: DisposableStore, output?: { launched: Promise<number>; exited: Promise<number> }) {
 	const management = store.add(await connectRemoteAgentManagement(options, authority, 'renderer'));
 	store.add(management.protocol);
-	const environment = await RemoteExtensionEnvironmentChannelClient.getEnvironmentData(management.client.getChannel('remoteextensionsenvironment'), authority, undefined);
+	const channel = management.client.getChannel('remoteextensionsenvironment');
+	const environment = await RemoteExtensionEnvironmentChannelClient.getEnvironmentData(channel, authority, undefined);
 	assert.equal(environment.pid, pid, 'Unexpected server process');
 	assert.equal(environment.arch, process.arch, 'Unexpected server architecture');
 	console.log(`Management connected to the local server (${process.platform}/${environment.arch}, PID ${pid})`);
@@ -116,16 +120,60 @@ async function check(run: string, socket: string, token: string, pid: number, la
 	store.add(host.protocol);
 	const ready = await Event.toPromise(host.protocol.onMessage, store);
 	assert.ok(isMessageOfType(ready, MessageType.Ready), 'Expected the extension host Ready message');
-	const child = await launched;
-	assert.ok(child > 0 && child !== pid);
-	console.log(`Extension host ready (PID ${child})`);
+	const child = await output?.launched;
+	if (child !== undefined) {
+		assert.ok(child > 0 && child !== pid);
+	}
+	console.log(child ? `Extension host ready (PID ${child})` : 'Extension host ready');
 	host.protocol.send(createMessageOfType(MessageType.Terminate));
 	host.protocol.sendDisconnect();
 	await host.protocol.drain();
-	assert.equal(await exited, child, 'Expected the launched extension host to exit');
+	if (output) {
+		assert.equal(await output.exited, child, 'Expected the launched extension host to exit');
+	} else {
+		const deadline = Date.now() + 15_000;
+		while (!await RemoteExtensionEnvironmentChannelClient.getExtensionHostExitInfo(channel, authority, host.reconnectionToken)) {
+			assert.ok(Date.now() < deadline, 'Timed out waiting for extension host exit');
+			await delay(100);
+		}
+	}
 	console.log('Extension host exit confirmed by the server');
 	management.protocol.sendDisconnect();
 	await management.protocol.drain();
+}
+
+async function runSupervised(run: string) {
+	assert.notEqual(process.platform, 'win32', 'Supervised Windows launch requires independent pipe and file ACL verification');
+	const store = new DisposableStore();
+	const revision = () => execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
+	const identity = { platform: process.platform, architecture: process.arch, quality: 'development', provenance: 'offline-fixture', commit: revision() };
+	const supervisor = new MissionControlServerSupervisor({
+		artifact: { root, nodePath: process.execPath, isDevelopment: true },
+		expected: identity,
+		// The local development checkout is not a signed distribution artifact.
+		async verifyArtifact(artifact) {
+			assert.equal(artifact.root, root);
+			assert.equal(artifact.nodePath, process.execPath);
+			return { ...identity, commit: revision() };
+		}
+	});
+	let session: IMissionControlServerSession | undefined;
+	try {
+		const { options, owner, client } = await connect(store, {
+			start: async token => session = await supervisor.start(token)
+		});
+		assert.ok(session);
+		const exited = Event.toPromise(session.onDidExit, store);
+		assert.ok(await raceTimeout(check(run, options, session.pid, store).then(() => true), 120_000), 'Timed out checking the supervised server');
+		await owner.stopMissionControlEditorAccess();
+		await exited;
+		await client.ping();
+		assert.equal((await owner.getMissionControlEditorAccessStatus()).state, 'off');
+		console.log('Owner Stop terminated the supervised server and preserved the chat connection');
+	} finally {
+		store.dispose();
+		await session?.stop();
+	}
 }
 
 async function runServer(run: string) {
@@ -177,7 +225,10 @@ async function runServer(run: string) {
 		const result = await raceTimeout(Promise.race([
 			listening.p.then(async () => {
 				assert.ok(child.pid);
-				await check(run, socket, token, child.pid, launched.p, exited.p, store);
+				const { options, owner, client } = await connect(store, testEndpoint(store.add(new MissionControlServerEndpoint(socket, token))));
+				await check(run, options, child.pid, store, { launched: launched.p, exited: exited.p });
+				await owner.stopMissionControlEditorAccess();
+				await client.ping();
 				return true;
 			}),
 			closed.then(([code]) => { throw new Error(`The test server exited early (code ${code}; ${[...failures].join(', ') || 'no diagnostic code'})`); })
@@ -196,7 +247,11 @@ async function runServer(run: string) {
 
 const run = await realpath(await mkdtemp(join(process.platform === 'darwin' ? '/tmp' : tmpdir(), 'ghenv-server-')));
 try {
-	await runServer(run);
+	if (process.argv.includes('--supervised')) {
+		await runSupervised(run);
+	} else {
+		await runServer(run);
+	}
 } finally {
 	await rm(run, { recursive: true, force: true, maxRetries: 10 });
 }

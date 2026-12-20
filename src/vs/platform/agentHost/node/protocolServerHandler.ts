@@ -88,10 +88,10 @@ import { ActionEnvelope, ActionType, INotification, ProtocolActionEnvelope, isAn
 import { AutomationTargetKind, type AutomationDefinition, type AutomationSessionTemplate } from '../common/state/protocol/channels-automation/state.js';
 import { compareProtocolVersions, isActionKnownToVersion, PROTOCOL_VERSION } from '../common/state/protocol/version/registry.js';
 import { AgentHostTcpBudget } from '../common/agentHostTcpConnection.js';
-import { gitHubEnvironmentServerMethod, readGitHubEnvironmentServerFrame, type GitHubEnvironmentServerFrame } from '../common/gitHubEnvironmentServerProtocol.js';
+import { gitHubEnvironmentRelayTestMethod, gitHubEnvironmentServerMethod, readGitHubEnvironmentRelayTestFrame, readGitHubEnvironmentServerFrame, type GitHubEnvironmentServerFrame } from '../common/gitHubEnvironmentServerProtocol.js';
 import { GitHubEnvironmentServerCapabilityMetaKey } from '../common/meta/gitHubEnvironmentServerMeta.js';
-import { GitHubEnvironmentServerHost, isGitHubEnvironmentServerLane, isUsableGitHubEnvironmentServerGrant, type IGitHubEnvironmentServerGrant } from './gitHubEnvironmentServerHost.js';
-import type { IObservable } from '../../../base/common/observable.js';
+import { GitHubEnvironmentServerHost, isAuthenticatedMissionControlLane, type IGitHubEnvironmentServerGrant } from './gitHubEnvironmentServerHost.js';
+import type { MissionControlEditorAccess } from './missionControl/missionControlEditorAccess.js';
 import { agentHostStateReceiveLimits, negotiateChannelFlowControl } from '../common/agentHostChannel.js';
 import { ChannelRecoveryKind, type ChannelFlowControl, type ResumedChannelSubscription } from '../common/state/protocol/common/state.js';
 import { AgentHostConnectionChannels } from './agentHostConnectionChannels.js';
@@ -164,7 +164,7 @@ import { isAgentHostTelemetryService } from './agentHostTelemetryService.js';
 import { IDevContainerAgentHostMainService } from '../common/devContainerAgentHost.js';
 import { DevContainerAgentHostProtocol } from './devContainerAgentHostProtocol.js';
 import { toErrorMessage } from '../../../base/common/errorMessage.js';
-import { getErrorCode, isCancellationError } from '../../../base/common/errors.js';
+import { CancellationError, getErrorCode, isCancellationError } from '../../../base/common/errors.js';
 import { toPolicyResolutionErrorData } from '../common/meta/errorMeta.js';
 import type { AuthRequiredErrorData } from '../common/state/protocol/common/errors.js';
 import { extUriBiasedIgnorePathCase } from '../../../base/common/resources.js';
@@ -778,11 +778,13 @@ export interface IProtocolServerConfig {
 	 * client. Never offered to direct clients.
 	 */
 	readonly devTunnel?: IProtocolServerDevTunnel;
+	/** Only an opted-in development listener supplies the current registration owner for the relay diagnostic. */
+	readonly gitHubEnvironmentRelayTestOwner?: () => string | undefined;
 	/**
 	 * Experimental VS Code Server access for authenticated, writable Mission Control lanes of the grant's owner. Absent
 	 * unless the listener's composition opts in; never offered to direct, passive or other relay clients.
 	 */
-	readonly gitHubEnvironmentServer?: IObservable<IGitHubEnvironmentServerGrant | undefined>;
+	readonly gitHubEnvironmentServer?: MissionControlEditorAccess;
 	/** The build advertised with the upgrade method. Defaults to this process's build. */
 	readonly build?: IAgentHostBuild;
 }
@@ -1216,6 +1218,20 @@ export class ProtocolServerHandler extends Disposable implements IAgentHostClien
 		return devTunnel && this._servesDevTunnel(transport) ? { [AgentHostDevTunnelCapabilityMetaKey]: devTunnel.status } : {};
 	}
 
+	private _tryCaptureActiveRelayAuthorization(client: IConnectedClient): (() => void) | undefined {
+		if (client.disposables.isDisposed || this._getActiveClient(client.clientId) !== client || !client.transport.relayAuthentication?.authenticated) {
+			return undefined;
+		}
+		try {
+			return this._captureRelayAuthorization(client);
+		} catch (error) {
+			if (error instanceof ProtocolError && error.code === AHP_AUTH_REQUIRED) {
+				return undefined;
+			}
+			throw error;
+		}
+	}
+
 	/** Only writable Mission Control lanes of an opted-in listener; the owner and credential are checked per binding. */
 	private _servesGitHubEnvironmentServer(transport: IProtocolTransport): boolean {
 		return !!this._config.gitHubEnvironmentServer && !this._config.relayRoots
@@ -1223,15 +1239,14 @@ export class ProtocolServerHandler extends Disposable implements IAgentHostClien
 			&& transport.relayClientId !== undefined && transport.relayPassive === false;
 	}
 
-	/** Advertises protocol support while a grant is configured. It carries no token and does not authorize a binding. */
+	/** A chat already connected before the owner opts in must not need to reconnect. */
 	private _getGitHubEnvironmentServerMeta(transport: IProtocolTransport): Pick<IAgentHostExtensionInitializeResultMeta, typeof GitHubEnvironmentServerCapabilityMetaKey> {
-		const grant = this._config.gitHubEnvironmentServer?.get();
-		return grant && isUsableGitHubEnvironmentServerGrant(grant) && this._servesGitHubEnvironmentServer(transport) ? { [GitHubEnvironmentServerCapabilityMetaKey]: 1 } : {};
+		return this._servesGitHubEnvironmentServer(transport) && this._config.gitHubEnvironmentServer?.supports(transport) ? { [GitHubEnvironmentServerCapabilityMetaKey]: 1 } : {};
 	}
 
 	private _receiveGitHubEnvironmentServerFrame(client: IConnectedClient, params: unknown): void {
-		const grant = this._config.gitHubEnvironmentServer;
-		if (!grant || client.disposables.isDisposed || !this._servesGitHubEnvironmentServer(client.transport) || client.transport.relayClientId !== client.clientId) {
+		const access = this._config.gitHubEnvironmentServer;
+		if (!access || client.disposables.isDisposed || !this._servesGitHubEnvironmentServer(client.transport) || client.transport.relayClientId !== client.clientId) {
 			return;
 		}
 		const frame = readGitHubEnvironmentServerFrame(params);
@@ -1243,11 +1258,38 @@ export class ProtocolServerHandler extends Disposable implements IAgentHostClien
 			if (frame.kind !== 'bind') {
 				return;
 			}
-			client.gitHubEnvironmentServer = client.disposables.add(new GitHubEnvironmentServerHost(grant, {
+			client.gitHubEnvironmentServer = client.disposables.add(new GitHubEnvironmentServerHost(access.grant, {
 				send: value => this._sendGitHubEnvironmentServerFrame(client, value),
 				captureAuthorization: candidate => this._captureGitHubEnvironmentServerAuthorization(client, candidate),
 				onDidChangeAuthorization: Event.any(client.transport.onDidRelayAuthenticationExpire ?? Event.None, this.onDidChangeConnectedClients),
 			}));
+		}
+		if (frame.kind === 'bind') {
+			const server = client.gitHubEnvironmentServer;
+			const revoke = () => this._sendGitHubEnvironmentServerFrame(client, { kind: 'revoke', binding: frame.binding });
+			const check = this._tryCaptureActiveRelayAuthorization(client);
+			if (!check) {
+				revoke();
+				return;
+			}
+			void access.request(client.transport, frame.binding, () => {
+				if (client.disposables.isDisposed || this._getActiveClient(client.clientId) !== client) {
+					throw new CancellationError();
+				}
+				check();
+			}).then(approved => {
+				if (!client.disposables.isDisposed) {
+					if (approved) {
+						server.receive(frame);
+					} else {
+						revoke();
+					}
+				}
+			}).catch(() => this._logService.warn('[ProtocolServer] Editor access request ended before delivery'));
+			return;
+		}
+		if (frame.kind === 'revoke') {
+			access.cancel(client.transport, frame.binding);
 		}
 		client.gitHubEnvironmentServer.receive(frame);
 	}
@@ -1263,7 +1305,7 @@ export class ProtocolServerHandler extends Disposable implements IAgentHostClien
 	private _captureGitHubEnvironmentServerAuthorization(client: IConnectedClient, grant: IGitHubEnvironmentServerGrant): () => void {
 		const check = () => {
 			if (client.disposables.isDisposed || this._getActiveClient(client.clientId) !== client
-				|| !this._servesGitHubEnvironmentServer(client.transport) || !isGitHubEnvironmentServerLane(client.transport, client.clientId, grant)) {
+				|| !this._config.gitHubEnvironmentServer?.owns(client.transport, grant) || !isAuthenticatedMissionControlLane(client.transport, client.clientId, grant.owner)) {
 				throw new ProtocolError(AhpErrorCodes.PermissionDenied, 'GitHub Environment server access is not authorized on this connection');
 			}
 		};
@@ -1693,6 +1735,18 @@ export class ProtocolServerHandler extends Disposable implements IAgentHostClien
 
 	private _handleClientNotification(client: IConnectedClient, message: JsonRpcNotification): void {
 		const method: string = message.method;
+		if (method === gitHubEnvironmentRelayTestMethod) {
+			const owner = this._config.gitHubEnvironmentRelayTestOwner?.();
+			if (!owner || this._config.relayRoots || !isAuthenticatedMissionControlLane(client.transport, client.clientId, owner)) {
+				return;
+			}
+			const frame = readGitHubEnvironmentRelayTestFrame(message.params);
+			if (frame?.kind === 'ping' && this._tryCaptureActiveRelayAuthorization(client)) {
+				client.channels.send({ jsonrpc: '2.0', method, params: { kind: 'pong', nonce: frame.nonce } });
+				this._logService.trace('[ProtocolServer] Replied to a GitHub Environment relay test');
+			}
+			return;
+		}
 		if (method === gitHubEnvironmentServerMethod) {
 			this._receiveGitHubEnvironmentServerFrame(client, message.params);
 			return;

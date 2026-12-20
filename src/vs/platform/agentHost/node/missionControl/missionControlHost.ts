@@ -34,8 +34,8 @@ import { IAgentHostProviderService } from '../agentHostProviderService.js';
 import { IAgentHostProxyResolver } from '../agentHostProxyResolver.js';
 import { AgentHostStateManager, IAgentHostStateManager } from '../agentHostStateManager.js';
 import { ProtocolServerHandler, type IProtocolServerDevTunnel } from '../protocolServerHandler.js';
-import type { IGitHubEnvironmentServerGrant } from '../gitHubEnvironmentServerHost.js';
-import type { IObservable } from '../../../../base/common/observable.js';
+import { derived, observableValue, registerAutorunSelfDisposable, type IObservable } from '../../../../base/common/observable.js';
+import type { IMissionControlEditorRegistration, MissionControlEditorAccess } from './missionControlEditorAccess.js';
 import { MissionControlEnvironment, type IMissionControlRelayDiagnostic } from './missionControlEnvironment.js';
 import { toMissionControlSocket, type MissionControlProtocolServer, type MissionControlPublishDiagnostic, type MissionControlRelayCloseReason } from './missionControlProtocolServer.js';
 import { MissionControlSdkEventSource } from './missionControlSdkEventSource.js';
@@ -64,8 +64,12 @@ interface IMissionControlHostOptions {
 	readonly trackProtocolHandler: (handler: ProtocolServerHandler) => IDisposable;
 	/** Shares this host through a Dev Tunnel next to its GitHub environment, at the request of a relay client. */
 	readonly devTunnel?: IProtocolServerDevTunnel;
-	/** Opts this listener into VS Code Server access for its owner's writable lanes. Only tests supply a grant. */
-	readonly gitHubEnvironmentServer?: IObservable<IGitHubEnvironmentServerGrant | undefined>;
+	readonly enableGitHubEnvironmentRelayTest?: boolean;
+	/**
+	 * VS Code Server access for the owner's writable lanes. Offered only on the relay of a local test registration: no live
+	 * transport yet protects editor traffic as confidential.
+	 */
+	readonly createEditorAccess?: (registration: IObservable<IMissionControlEditorRegistration | undefined>) => MissionControlEditorAccess;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -293,6 +297,14 @@ export function formatMissionControlEnvironmentName(product: IProductService, na
 /** Entry-owned adapter from the native runtime graph to the registration lifecycle. */
 export class MissionControlHost extends Disposable {
 	readonly environment: MissionControlEnvironment;
+	readonly editorAccess: MissionControlEditorAccess | undefined;
+	/**
+	 * Read-only status of the live registration whose owner, the canonical GitHub user id its relay lanes authenticate as,
+	 * may be offered editor access. Present only while the registration's own check-ins and this host's current Copilot
+	 * credential both establish allowed remote-control policy; the same registration keeps the same object. Never sent to
+	 * clients.
+	 */
+	readonly editorRegistration: IObservable<IMissionControlEditorRegistration | undefined>;
 	private readonly _projects: MissionControlProjects;
 	private readonly _publishTelemetry: MissionControlPublishTelemetry;
 	private readonly _ahpLogDirectory: URI;
@@ -300,7 +312,7 @@ export class MissionControlHost extends Disposable {
 	private _projectRoots: () => readonly string[] = () => [];
 	/** The current environment mirror's task archive sync. */
 	private _archiveSync: MissionControlTaskArchiveSync | undefined;
-	private _publishedPolicy: GitHubEnvironmentsHostPolicyState | undefined;
+	private readonly _publishedPolicy = observableValue<GitHubEnvironmentsHostPolicyState | undefined>(this, undefined);
 	private _publishedPolicyToken: string | undefined;
 	private _policyRefreshGeneration = 0;
 	private readonly _policyRefreshCts = this._register(new MutableDisposable<CancellationTokenSource>());
@@ -399,6 +411,13 @@ export class MissionControlHost extends Disposable {
 			}),
 		}));
 
+		this.editorRegistration = derived(this, reader => {
+			const registration = this.environment.approvedRegistration.read(reader);
+			return registration && this._publishedPolicy.read(reader) === 'allowed' ? registration : undefined;
+		});
+		if (this._options.createEditorAccess) {
+			this.editorAccess = this._register(this._options.createEditorAccess(this.editorRegistration));
+		}
 		this._register(toDisposable(() => this._publishPolicy(undefined)));
 		this._register(this.environment.onDidWithdrawForPolicy(() => {
 			void this.refreshAdvertisedPolicy();
@@ -576,10 +595,10 @@ export class MissionControlHost extends Disposable {
 	}
 
 	private _publishPolicy(state: GitHubEnvironmentsHostPolicyState | undefined): void {
-		if (state === this._publishedPolicy) {
+		if (state === this._publishedPolicy.get()) {
 			return;
 		}
-		this._publishedPolicy = state;
+		this._publishedPolicy.set(state, undefined);
 		this._configurationService.publishRootTransientValues?.({
 			[GITHUB_ENVIRONMENTS_POLICY_KEY]: state === undefined ? null : { schemaVersion: 1, state } satisfies IGitHubEnvironmentsHostPolicyV1,
 		});
@@ -589,6 +608,8 @@ export class MissionControlHost extends Disposable {
 		this._grantedRoots = getRoots;
 		this._projectRoots = getProjects;
 		const directory = defaultDirectory ?? roots[0];
+		const testEnvironmentId = this._options.enableGitHubEnvironmentRelayTest && this.environment.isEnabled ? this.environment.environmentId : undefined;
+		let boundRegistration: IMissionControlEditorRegistration | undefined;
 		const handler = this._instantiationService.createInstance(
 			ProtocolServerHandler,
 			this._agentService,
@@ -616,7 +637,11 @@ export class MissionControlHost extends Disposable {
 				sessionListAdapter: toMissionControlSessionList,
 				extension: relay.rootMeta ? this._instantiationService.createInstance(MissionControlCopilotExtension, this._projects) : undefined,
 				devTunnel: this._options.devTunnel,
-				gitHubEnvironmentServer: this._options.gitHubEnvironmentServer,
+				gitHubEnvironmentServer: this.environment.isLocalTestRegistration ? this.editorAccess : undefined,
+				gitHubEnvironmentRelayTestOwner: testEnvironmentId ? () => {
+					const current = this.editorRegistration.get();
+					return current && current === boundRegistration && current.environmentId === testEnvironmentId && !relay.isClosed ? current.owner : undefined;
+				} : undefined,
 				relayResourceRoots: readOnly => this._resourceRoots(readOnly, getRoots()),
 				defaultDirectory: directory ? URI.file(directory).toString() : undefined,
 				completionTriggerCharacters: this._completions.triggerCharacters,
@@ -624,7 +649,21 @@ export class MissionControlHost extends Disposable {
 			},
 			this._options.clientFileSystemProvider,
 		);
-		return this._options.trackProtocolHandler(handler);
+		const tracked = this._options.trackProtocolHandler(handler);
+		if (!testEnvironmentId) {
+			return tracked;
+		}
+		const listener = new DisposableStore();
+		// Check-in approves the registration after the relay connects. Never rebind this listener to a replacement.
+		registerAutorunSelfDisposable(listener, reader => {
+			boundRegistration = this.editorRegistration.read(reader);
+			if (boundRegistration) {
+				reader.dispose();
+			}
+		});
+		listener.add(toDisposable(() => { boundRegistration = undefined; }));
+		listener.add(tracked);
+		return listener;
 	}
 
 	private _resourceRoots(readOnly: boolean, grantedRoots: readonly string[]): readonly string[] {

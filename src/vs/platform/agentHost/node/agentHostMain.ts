@@ -43,6 +43,7 @@ import { IAgentHostProviderService } from './agentHostProviderService.js';
 import { ProtocolServerHandler, type IProtocolServerGitHubEnvironment } from './protocolServerHandler.js';
 import { formatMissionControlEnvironmentName, getMissionControlEnvironmentName, MissionControlHost } from './missionControl/missionControlHost.js';
 import { MissionControlClientRegistration } from './missionControl/missionControlClientRegistration.js';
+import { MissionControlEditorAccess } from './missionControl/missionControlEditorAccess.js';
 import { AgentHostDevTunnelSharing } from './agentHostDevTunnelSharing.js';
 import { WebSocketProtocolServer } from './webSocketTransport.js';
 import { MessagePortProtocolServer } from './messagePortProtocolServer.js';
@@ -185,6 +186,7 @@ async function startAgentHost(): Promise<void> {
 	const clientCommandsRegistry = new AgentHostClientCommandsRegistry(!!utilityProcessServer);
 	let proxyResolver!: IAgentHostProxyResolver;
 	const hostLaunchKind = readAgentHostLaunchKind(process.env[AgentHostLaunchKindEnvVar]);
+	const relayTestRequested = process.env['VSCODE_GHENV_RELAY_TEST'] === '1';
 	try {
 		byokLmBridgeRegistry = new ByokLmBridgeRegistry();
 		runtime = await createAgentHostRuntime({
@@ -448,6 +450,7 @@ async function startAgentHost(): Promise<void> {
 	const devTunnelSharing = server instanceof UtilityProcessServer
 		? protocolIngressDisposables.add(new AgentHostDevTunnelSharing((): string | undefined => missionControl.environment.isEnabled ? missionControl.environment.accountId : undefined))
 		: undefined;
+	const isWindowsDesktopDevHost = isWindows && !environmentService.isBuilt && server instanceof UtilityProcessServer && hostLaunchKind === AgentHostLaunchKind.VSCodeMainProcess;
 	const missionControl = protocolIngressDisposables.add(instantiationService.createInstance(MissionControlHost, {
 		hostLaunchKind,
 		clientFileSystemProvider,
@@ -459,6 +462,11 @@ async function startAgentHost(): Promise<void> {
 			});
 		},
 		devTunnel: devTunnelSharing,
+		enableGitHubEnvironmentRelayTest: isWindowsDesktopDevHost && !productService.commit && relayTestRequested,
+		// No live transport currently supplies independently verified client identity and protected editor traffic.
+		createEditorAccess: isWindowsDesktopDevHost
+			? registration => new MissionControlEditorAccess(registration, undefined, logService)
+			: undefined,
 	}));
 	const management = instantiationService.createInstance(
 		AgentHostManagementService,
@@ -475,6 +483,7 @@ async function startAgentHost(): Promise<void> {
 		},
 	);
 	management.setMissionControl(missionControl.environment);
+	management.setMissionControlEditorAccess(missionControl.editorAccess);
 	management.setDevTunnelSharing(devTunnelSharing);
 	protocolIngressDisposables.add(missionControl.environment.onDidWithdrawForPolicy(reason => githubEnvironmentPolicyWithdrawnEmitter.fire(reason)));
 	server.registerChannel(AgentHostIpcChannels.Management, ProxyChannel.fromService(management, disposables));

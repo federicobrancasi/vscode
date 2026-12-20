@@ -37,6 +37,7 @@ import type { IConnectionDiagnosticError } from './connectionDiagnostics.js';
 import type { IAgentHostGitHubEnvironmentRegistration, IAgentHostMcpAuthenticationRequest } from './agentHostExtensionProtocol.js';
 import type { IAgentHostGitHubEnvironmentStatus } from './meta/agentHostGitHubEnvironmentMeta.js';
 import type { AgentHostDevTunnelErrorReason, IAgentHostDevTunnel, IAgentHostDevTunnelStatus } from './meta/agentHostDevTunnelMeta.js';
+import type { IMissionControlEditorAccess, MissionControlEditorAccessStatus } from './missionControlEditorAccess.js';
 import type { IMcpServerConfiguration } from '../../mcp/common/mcpPlatformTypes.js';
 import type { IAgentHostSavedChat, IAgentHostSavedChatContinuation, IAgentHostSavedChatContinuationResult } from './agentHostSavedChat.js';
 import type { CompletionsParams, CompletionsResult, CreateTerminalParams, ResolveSessionConfigResult, SessionConfigCompletionsResult } from './state/protocol/commands.js';
@@ -1042,6 +1043,13 @@ export interface IAgentHostManagementService {
 	sealMissionControlCredential(request: IMissionControlCredentialSealingRequest): Promise<string>;
 	getMissionControlEnvironmentId(): Promise<string | undefined>;
 	getMissionControlEnvironmentName(): Promise<string | undefined>;
+	/** Local owner controls only; never part of the Agent Host Protocol. */
+	readonly onDidChangeMissionControlEditorAccess: Event<MissionControlEditorAccessStatus>;
+	getMissionControlEditorAccessStatus(): Promise<MissionControlEditorAccessStatus>;
+	startMissionControlEditorAccess(): Promise<void>;
+	claimMissionControlEditorAccess(requestId: string): Promise<boolean>;
+	respondMissionControlEditorAccess(requestId: string, approved: boolean): Promise<void>;
+	stopMissionControlEditorAccess(): Promise<void>;
 	/** Fires with {@link getRemoteDeviceCount} when it changes. */
 	readonly onDidChangeRemoteDeviceCount: Event<number>;
 	/**
@@ -1627,6 +1635,8 @@ export interface IAgentConnection extends Partial<IAgentHostCustomizationManagem
 	listPluginInstallations?(provider: AgentProvider, session?: URI, chat?: URI): Promise<readonly IAgentPluginInstallation[]>;
 	/** Opens a private, non-resumable stream in the connected host's network. */
 	openTcpConnection?(target: { host: string; port: number }): Promise<IAgentHostTcpConnection>;
+	/** Developer diagnostic: match one reply on the current GitHub Environment connection without requesting editor access. */
+	testGitHubEnvironmentRelay?(token: CancellationToken): Promise<void>;
 	/** Request a revocable server binding only for an explicit editor resolution, never for chat discovery. */
 	acquireGitHubEnvironmentServer?(lifetime: CancellationToken): Promise<IObservable<IGitHubEnvironmentServer | undefined> | undefined>;
 	/**
@@ -1976,6 +1986,8 @@ export interface IAgentHostService extends IAgentConnection {
 	sealMissionControlCredential?(request: IMissionControlCredentialSealingRequest): Promise<string>;
 	getMissionControlEnvironmentId?(): Promise<string | undefined>;
 	getMissionControlEnvironmentName?(): Promise<string | undefined>;
+	/** Available only through the local native Agent Host management connection. */
+	readonly missionControlEditorAccess?: IMissionControlEditorAccess;
 	/**
 	 * Handles requests of clients of this computer's GitHub environment to also share it through a Dev Tunnel; one
 	 * window handles each request. Available only through the local native Agent Host management connection.

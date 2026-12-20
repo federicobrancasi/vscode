@@ -17,7 +17,7 @@ import { NullLogService } from '../../../log/common/log.js';
 import { AhpJsonlLogger, AhpJsonlLogRetention, getAhpLogByteLength, isAhpJsonlLoggingEnabled, isAhpLogFileFor, stringifyAhpLogEntry } from '../../common/ahpJsonlLogger.js';
 import { AnswerShellAuthenticationExtensionMethod, RegisterGitHubEnvironmentExtensionMethod } from '../../common/agentHostExtensionProtocol.js';
 import { ClientForwardingDataNotification, ClientGitCredentialExtensionMethod } from '../../common/clientForwardingProtocol.js';
-import { gitHubEnvironmentServerMethod } from '../../common/gitHubEnvironmentServerProtocol.js';
+import { gitHubEnvironmentRelayTestMethod, gitHubEnvironmentServerMethod } from '../../common/gitHubEnvironmentServerProtocol.js';
 
 suite('AhpJsonlLogger', () => {
 
@@ -704,7 +704,7 @@ suite('AhpJsonlLogger', () => {
 		assert.ok(lines[2].length < 1024 * 1024);
 	});
 
-	test('excludes GitHub environment server frames in both directions without disturbing surrounding logs or budget', async () => {
+	test('excludes GitHub environment server and diagnostic frames in both directions without disturbing surrounding logs or budget', async () => {
 		const tokenCanary = 'GHENV-TOKEN-CANARY-9f2a';
 		const binaryCanary = 'R0hFTlYtQklOQVJZLUNBTkFSWQ==';
 		const malformedCanary = 'GHENV-MALFORMED-CANARY-7c3d';
@@ -730,6 +730,7 @@ suite('AhpJsonlLogger', () => {
 			onlyExcludedFiles, new NullLogService(),
 		));
 		for (const dir of ['c2s', 's2c'] as const) {
+			onlyExcludedLogger.log({ jsonrpc: '2.0', method: gitHubEnvironmentRelayTestMethod, params: { kind: dir === 'c2s' ? 'ping' : 'pong', nonce: binding } }, dir);
 			onlyExcludedLogger.log({ jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: { binding, kind: 'bind' } }, dir);
 			onlyExcludedLogger.log(boundFrame, dir);
 			onlyExcludedLogger.log(dataFrame, dir);
@@ -807,10 +808,11 @@ suite('AhpJsonlLogger', () => {
 			const boundFrame = { jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: { binding, kind: 'bound', connectionToken: tokenCanary, expiresAt: 100 } };
 			const dataFrame = { jsonrpc: '2.0', method: gitHubEnvironmentServerMethod, params: { binding, kind: 'data', stream: 1, offset: 0, data: binaryCanary } };
 			const malformedFrame = { jsonrpc: topLevelCanary, id: 9, method: gitHubEnvironmentServerMethod, authorization: topLevelCanary, extra: topLevelCanary, params: malformedCanary };
+			const diagnostic = { jsonrpc: '2.0', method: gitHubEnvironmentRelayTestMethod, params: { kind: 'pong', nonce: binding } };
 			const normalBefore = { jsonrpc: '2.0', id: 1, method: 'ping' };
 			const normalAfter = { jsonrpc: '2.0', id: 2, result: { ok: true } };
 			const relayBatch = { kind: 'batch', generation: 1, items: [normalBefore, boundFrame, dataFrame, malformedFrame, normalAfter] };
-			const jsonRpcBatch = [normalBefore, boundFrame, normalAfter];
+			const jsonRpcBatch = [normalBefore, boundFrame, diagnostic, normalAfter];
 
 			const liveBefore = JSON.stringify([boundFrame, dataFrame, malformedFrame, relayBatch, jsonRpcBatch]);
 			const serialized = [boundFrame, dataFrame, malformedFrame, relayBatch, jsonRpcBatch].map(value => stringifyAhpLogEntry(value));
@@ -828,7 +830,7 @@ suite('AhpJsonlLogger', () => {
 					scrubbed,
 					scrubbedMalformed,
 					{ kind: 'batch', generation: 1, items: [normalBefore, scrubbed, scrubbed, scrubbedMalformed, normalAfter] },
-					[normalBefore, scrubbed, normalAfter],
+					[normalBefore, scrubbed, { jsonrpc: '2.0', method: gitHubEnvironmentRelayTestMethod, params: '<redacted github environment relay test>' }, normalAfter],
 				],
 				leaks: [false, false, false, false],
 				unchanged: true,

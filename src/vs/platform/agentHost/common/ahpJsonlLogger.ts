@@ -17,7 +17,7 @@ import { ILogService } from '../../log/common/log.js';
 import { AnswerShellAuthenticationExtensionMethod, RegisterGitHubEnvironmentExtensionMethod } from './agentHostExtensionProtocol.js';
 import { AHP_CANVAS_SCHEME } from './canvasUri.js';
 import { ClientForwardingDataNotification, ClientGitCredentialExtensionMethod } from './clientForwardingProtocol.js';
-import { gitHubEnvironmentServerMethod } from './gitHubEnvironmentServerProtocol.js';
+import { gitHubEnvironmentRelayTestMethod, gitHubEnvironmentServerMethod } from './gitHubEnvironmentServerProtocol.js';
 import { redactAgentPermissionFeedback } from './meta/agentPermissionResponseMeta.js';
 import { AddMcpServerConfigurationMethod, ApplyCustomizationInstallationMethod } from './agentHostCatalogManagement.js';
 
@@ -90,7 +90,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /** Whether a protocol message must be excluded from optional AHP JSONL transcripts. */
 export function isExcludedAhpLogMessage(message: unknown): boolean {
-	return isRecord(message) && message.method === gitHubEnvironmentServerMethod;
+	return isRecord(message) && (message.method === gitHubEnvironmentServerMethod || message.method === gitHubEnvironmentRelayTestMethod);
 }
 
 /** Serializes writes and bounds a logical host's history across connection generations. */
@@ -460,11 +460,11 @@ function _ahpReplacer(this: unknown, _key: string, value: unknown): unknown {
 		return '<redacted>';
 	}
 	if (isRecord(value)) {
-		if (value.method === gitHubEnvironmentServerMethod) {
+		if (isExcludedAhpLogMessage(value)) {
 			return {
 				...(value.jsonrpc === '2.0' ? { jsonrpc: '2.0' } : {}),
-				method: gitHubEnvironmentServerMethod,
-				params: REDACTED_GITHUB_ENVIRONMENT_SERVER_FRAME,
+				method: value.method,
+				params: value.method === gitHubEnvironmentServerMethod ? REDACTED_GITHUB_ENVIRONMENT_SERVER_FRAME : '<redacted github environment relay test>',
 			};
 		}
 		if ((value.method === AddMcpServerConfigurationMethod || value.method === ApplyCustomizationInstallationMethod) && isRecord(value.params)) {

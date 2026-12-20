@@ -41,8 +41,10 @@ import { type IAgentHostFirstResponseDiagnostic } from '../../common/otel/agentH
 import { DeferredPromise, raceCancellationError, raceTimeout, timeout } from '../../../../base/common/async.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { Disposable, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
+import { constObservable } from '../../../../base/common/observable.js';
 import { hasKey } from '../../../../base/common/types.js';
 import { URI } from '../../../../base/common/uri.js';
+import { generateUuid } from '../../../../base/common/uuid.js';
 import { vBoolean, vNumber, vObj, vOptionalProp, vString } from '../../../../base/common/validation.js';
 import { encodeBase64, VSBuffer } from '../../../../base/common/buffer.js';
 import { runWithFakedTimers } from '../../../../base/test/common/timeTravelScheduler.js';
@@ -93,8 +95,10 @@ import { AgentHostClientForwardingCapabilityMetaKey } from '../../common/meta/ag
 import { AgentHostClientAssignmentContextMetaKey, ClientAssignmentContextChangedNotification } from '../../common/meta/agentHostClientAssignmentContextMeta.js';
 import { AgentHostClientRecentFoldersCapabilityMetaKey } from '../../common/meta/agentHostClientRecentFoldersMeta.js';
 import { getAgentHostGitHubEnvironmentStatus, type IAgentHostGitHubEnvironmentStatus } from '../../common/meta/agentHostGitHubEnvironmentMeta.js';
+import { gitHubEnvironmentRelayTestMethod, gitHubEnvironmentServerMethod } from '../../common/gitHubEnvironmentServerProtocol.js';
 import { getAgentHostDevTunnelStatus, type IAgentHostDevTunnelStatus } from '../../common/meta/agentHostDevTunnelMeta.js';
 import { MissionControlEnvironment } from '../../node/missionControl/missionControlEnvironment.js';
+import { MissionControlEditorAccess } from '../../node/missionControl/missionControlEditorAccess.js';
 import { MissionControlAuthentication, MissionControlSealing, sealMissionControlCredential } from '../../node/missionControl/missionControlAuthentication.js';
 import { MissionControlProjects } from '../../node/missionControl/missionControlProjects.js';
 import { MissionControlCopilotExtension } from '../../node/missionControl/missionControlCopilotExtension.js';
@@ -8214,6 +8218,103 @@ suite('ProtocolServerHandler', () => {
 			};
 			return { relay, scopedHandler, connect };
 		}
+
+		function connectRelayTestClient(relay: MockProtocolServer, clientId: string | undefined, kind = AgentHostClientConnectionKind.MissionControl, passive = false) {
+			const transport = disposables.add(new class extends MockProtocolTransport {
+				laneId = this.clientId;
+				override get relayClientId() { return this.laneId; }
+				override get relayAuthentication() {
+					return { resource: 'fixture', owner: 'owner', authenticated: this.relayAuthenticated === true };
+				}
+			}(AgentHostTransportKind.WebSocket, clientId, passive, kind));
+			transport.relayAuthenticated = true;
+			relay.simulateConnection(transport);
+			transport.simulateMessage(request(1, 'initialize', { clientId: clientId ?? 'direct', protocolVersions: [PROTOCOL_VERSION] }));
+			return transport;
+		}
+
+		test('GitHub environment relay test answers only a valid ping and stops when the owner changes or withdraws', async () => {
+			let owner: string | undefined = 'owner';
+			const { relay, scopedHandler } = createExtensionHandler(undefined, { gitHubEnvironmentRelayTestOwner: () => owner });
+			const transport = connectRelayTestClient(relay, 'editor');
+			await scopedHandler.whenIdle();
+			const nonce = generateUuid();
+			const method = gitHubEnvironmentRelayTestMethod;
+			const ping = { kind: 'ping', nonce };
+			const pong = { kind: 'pong', nonce };
+			transport.sent.length = 0;
+			for (const params of [undefined, null, { kind: 'ping' }, { kind: 'ping', nonce: 'invalid' }, { kind: 'ping', nonce: [nonce] }, { ...ping, extra: true }, pong]) {
+				transport.simulateMessage(notification(method, params));
+			}
+			await scopedHandler.whenIdle();
+			assert.deepStrictEqual(transport.sent, []);
+
+			transport.simulateMessage(notification(method, ping));
+			await scopedHandler.whenIdle();
+			assert.deepStrictEqual(transport.sent, [notification(method, pong)]);
+			transport.sent.length = 0;
+			for (const current of ['other', undefined]) {
+				owner = current;
+				transport.simulateMessage(notification(method, { kind: 'ping', nonce: generateUuid() }));
+				await scopedHandler.whenIdle();
+				assert.deepStrictEqual(transport.sent, []);
+			}
+		});
+
+		test('GitHub environment relay test requires opt-in and an active authenticated Mission Control lane without affecting ordinary ping', async () => {
+			const disabled = createExtensionHandler(undefined);
+			const enabled = createExtensionHandler(undefined, { gitHubEnvironmentRelayTestOwner: () => 'owner' });
+			const unauthenticated = connectRelayTestClient(enabled.relay, 'unauthenticated');
+			const expired = connectRelayTestClient(enabled.relay, 'expired');
+			const stale = connectRelayTestClient(enabled.relay, 'stale');
+			const transports = [
+				connectRelayTestClient(disabled.relay, 'disabled'),
+				connectRelayTestClient(enabled.relay, 'passive', AgentHostClientConnectionKind.MissionControl, true),
+				connectRelayTestClient(enabled.relay, undefined, AgentHostClientConnectionKind.Local),
+				connectRelayTestClient(enabled.relay, 'other-relay', AgentHostClientConnectionKind.WebPubSub),
+				unauthenticated, expired, stale,
+			];
+			await Promise.all([enabled.scopedHandler.whenIdle(), disabled.scopedHandler.whenIdle()]);
+			unauthenticated.relayAuthenticated = false;
+			expired.relayCaptureAuthorization = () => { throw new ProtocolError(AHP_AUTH_REQUIRED, 'Relay identity expired'); };
+			stale.laneId = 'replacement';
+			for (const transport of transports) {
+				transport.sent.length = 0;
+				transport.simulateMessage(notification(gitHubEnvironmentRelayTestMethod, { kind: 'ping', nonce: generateUuid() }));
+				transport.simulateMessage(request(2, 'ping', {}));
+			}
+			await Promise.all([enabled.scopedHandler.whenIdle(), disabled.scopedHandler.whenIdle()]);
+			for (const transport of transports) {
+				assert.deepStrictEqual(transport.sent, [{ jsonrpc: '2.0', id: 2, result: null }], transport.clientId ?? 'direct');
+			}
+		});
+
+		test('rejects an editor binding if relay authorization expires during admission without closing chat', async () => {
+			const transport = disposables.add(new class extends MockProtocolTransport {
+				override get relayAuthentication() {
+					return { resource: 'fixture', owner: 'owner', authenticated: true };
+				}
+			}(AgentHostTransportKind.WebSocket, 'editor', false, AgentHostClientConnectionKind.MissionControl));
+			const access = disposables.add(new MissionControlEditorAccess(constObservable({ owner: 'owner', environmentId: 'env' }), {
+				verifiedClient: lane => lane === transport ? { label: 'Editor' } : undefined,
+				supervisor: { async start() { throw new Error('Unexpected server launch'); } },
+			}, logService));
+			await access.start();
+			const { relay, scopedHandler } = createExtensionHandler(undefined, { gitHubEnvironmentServer: access });
+			relay.simulateConnection(transport);
+			transport.simulateMessage(request(1, 'initialize', { clientId: 'editor', protocolVersions: [PROTOCOL_VERSION] }));
+			await scopedHandler.whenIdle();
+			transport.relayCaptureAuthorization = () => { throw new ProtocolError(AHP_AUTH_REQUIRED, 'Relay identity expired'); };
+			const binding = generateUuid();
+			transport.simulateMessage(notification(gitHubEnvironmentServerMethod, { kind: 'bind', binding }));
+			transport.simulateMessage(request(2, 'ping', {}));
+			await scopedHandler.whenIdle();
+			assert.deepStrictEqual({
+				frames: findNotifications(transport.sent, gitHubEnvironmentServerMethod).map(message => message.params),
+				state: (await access.getStatus()).state,
+				ping: findResponse(transport.sent, 2),
+			}, { frames: [{ kind: 'revoke', binding }], state: 'armed', ping: { jsonrpc: '2.0', id: 2, result: null } });
+		});
 
 		for (const withExtension of [false, true]) {
 			test(`preserves relay encryption keys after authentication ${withExtension ? 'with' : 'without'} listener extensions`, async () => {

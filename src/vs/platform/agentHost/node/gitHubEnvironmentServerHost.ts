@@ -43,13 +43,13 @@ export interface IGitHubEnvironmentServerLane {
 	readonly onDidChangeAuthorization: Event<void>;
 }
 
-/** Whether `transport` is a trusted, writable Mission Control lane of `clientId` authenticated as the grant's owner. */
-export function isGitHubEnvironmentServerLane(transport: IProtocolTransport, clientId: string, grant: IGitHubEnvironmentServerGrant): boolean {
+/** Whether `transport` is a writable Mission Control lane of `clientId` authenticated as the expected owner. */
+export function isAuthenticatedMissionControlLane(transport: IProtocolTransport, clientId: string, owner: string): boolean {
 	const identity = transport.relayAuthentication;
 	return transport.clientConnectionKind === AgentHostClientConnectionKind.MissionControl
 		&& transport.relayClientId !== undefined && transport.relayClientId === clientId
 		&& transport.relayPassive === false
-		&& identity?.authenticated === true && !!identity.owner && identity.owner === grant.owner;
+		&& identity?.authenticated === true && !!identity.owner && identity.owner === owner;
 }
 
 /** Whether a grant is unexpired and carries a token that clients accept. */

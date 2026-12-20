@@ -6,22 +6,20 @@
 import assert from 'node:assert/strict';
 import { DeferredPromise } from '../../../src/vs/base/common/async.js';
 import { DisposableStore, toDisposable } from '../../../src/vs/base/common/lifecycle.js';
-import { observableValue } from '../../../src/vs/base/common/observable.js';
 import { gitHubEnvironmentServerMethod, readGitHubEnvironmentServerFrame } from '../../../src/vs/platform/agentHost/common/gitHubEnvironmentServerProtocol.js';
 import { isJsonRpcNotification } from '../../../src/vs/platform/agentHost/common/state/sessionProtocol.js';
 import { RELIABLE_JSON_SUBPROTOCOL } from '../../../src/vs/platform/agentHost/common/webPubSub/framing.js';
-import type { IGitHubEnvironmentServerGrant } from '../../../src/vs/platform/agentHost/node/gitHubEnvironmentServerHost.js';
 import { MissionControlServerEndpoint } from '../../../src/vs/platform/agentHost/node/missionControl/missionControlServerEndpoint.js';
 import { installProtocolServer } from './protocol.mjs';
 import { createTestRelay } from './service.mjs';
+import { armTestOwner, testEndpoint, testOwner } from './owner.mjs';
 
 /** The only connection across the editor test bridge is the outer Web PubSub socket. */
 export async function serviceBoundary(store: DisposableStore, path: string, token: string) {
 	const relay = await createTestRelay(store);
-	const grant = observableValue<IGitHubEnvironmentServerGrant | undefined>('owner opt-in', {
-		owner: '123', expiresAt: Date.now() + 15 * 60_000, server: store.add(new MissionControlServerEndpoint(path, token))
-	});
-	installProtocolServer(store, relay.server, { scopedRelayCredentials: true, gitHubEnvironmentServer: grant });
+	const { access, owner } = testOwner(store, relay, testEndpoint(store.add(new MissionControlServerEndpoint(path, token))));
+	await armTestOwner(store, owner);
+	installProtocolServer(store, relay.server, { scopedRelayCredentials: true, gitHubEnvironmentServer: access });
 	store.add(relay.server.onConnection(lane => {
 		const seen = new Set<string>();
 		store.add(lane.onMessage(message => {

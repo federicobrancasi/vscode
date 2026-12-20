@@ -10,6 +10,7 @@ import { disposableLongTimeout, raceTimeout, Sequencer, timeout } from '../../..
 import { CancellationToken, cancelOnDispose } from '../../../../base/common/cancellation.js';
 import { combinedDisposable, Disposable, DisposableStore, MutableDisposable, toDisposable, type IDisposable } from '../../../../base/common/lifecycle.js';
 import { Emitter, type Event } from '../../../../base/common/event.js';
+import { observableValue, type IObservable } from '../../../../base/common/observable.js';
 import { StopWatch } from '../../../../base/common/stopwatch.js';
 import { Promises as FSPromises } from '../../../../base/node/pfs.js';
 import { CloudSandboxRequestError } from '../../common/cloudSandboxAgentHost.js';
@@ -26,6 +27,7 @@ import { MissionControlProtocolServer, type IMissionControlRelayDetails, type IM
 import { MissionControlAuthentication, MissionControlSealing, resolveMissionControlOwner } from './missionControlAuthentication.js';
 import { MissionControlSessionMirror } from './missionControlSessionMirror.js';
 import type { AhpJsonlLogger } from '../../common/ahpJsonlLogger.js';
+import type { IMissionControlEditorRegistration } from './missionControlEditorAccess.js';
 import { MissionControlOwnerMismatchError, MissionControlPolicyDisabledError } from '../../common/missionControlEnvironment.js';
 import { evaluateRemoteControlPolicy, type IRemoteControlAuthContext } from '../../common/missionControlRemoteControlPolicy.js';
 import { CategorizedConnectionError, type CategorizedConnectionErrorCode } from '../../common/connectionTelemetry.js';
@@ -48,6 +50,15 @@ interface IEnvironmentResponse {
 }
 
 const heartbeatInterval = 60_000;
+/** How long a confirmed registration stays approved unless another check-in re-evaluates its policy. */
+const approvalLifetime = 3 * heartbeatInterval;
+
+interface IMissionControlPolicyEvaluation {
+	/** The remote-control policy to forward with the registration. */
+	readonly remoteControl: Record<string, unknown> | undefined;
+	/** Whether the policy positively allows sharing, rather than leaving its enforcement to Mission Control. */
+	readonly approved: boolean;
+}
 
 /** A relay loss or recovery, with bounded details for telemetry. */
 export interface IMissionControlRelayDiagnostic extends IConnectionDiagnosticEvent {
@@ -257,6 +268,18 @@ export class MissionControlEnvironment extends Disposable {
 	/** Fires with the reason when enterprise policy withdraws an existing registration. */
 	readonly onDidWithdrawForPolicy = this._onDidWithdrawForPolicy.event;
 
+	private readonly _approvedRegistration = observableValue<IMissionControlEditorRegistration | undefined>(this, undefined);
+	/**
+	 * Read-only status of the live registration that the latest current check-in confirmed while its remote-control policy
+	 * positively allowed sharing. `owner` is the canonical GitHub user id verified for the registering credential, which its
+	 * relay lanes authenticate as. It keeps the same object for the same registration, and clears on withdrawal,
+	 * reconfiguration, a policy change, a failed check-in, a closed relay, or when no check-in confirmed it recently.
+	 * Observing it never starts, refreshes or withdraws a registration.
+	 */
+	readonly approvedRegistration: IObservable<IMissionControlEditorRegistration | undefined> = this._approvedRegistration;
+	private readonly _approvalExpiry = this._register(new MutableDisposable<IDisposable>());
+	private _approval: { readonly generation: number; readonly registration: IMissionControlEditorRegistration } | undefined;
+
 	constructor(private readonly _host: IMissionControlEnvironmentHost) {
 		super();
 		this._register(toDisposable(() => {
@@ -272,6 +295,7 @@ export class MissionControlEnvironment extends Disposable {
 		if (_host.onDidChangeRemoteControlPolicy) {
 			this._register(_host.onDidChangeRemoteControlPolicy(() => {
 				this._policyRefresh++;
+				this._clearApproval();
 				if (this._options?.live) {
 					void this._checkIn().catch(this._host.onError);
 				}
@@ -305,6 +329,8 @@ export class MissionControlEnvironment extends Disposable {
 	get environmentId(): string | undefined { return this._environment?.id; }
 	get environmentName(): string { return this._options?.name ?? this._host.name; }
 	get isEnabled(): boolean { return this._options?.live === true; }
+	/** Whether a registration is configured with a loopback test endpoint rather than with Mission Control. */
+	get isLocalTestRegistration(): boolean { return this._options !== undefined && this._options.live !== true; }
 	/** The GitHub account the environment is configured for. */
 	get accountId(): string | undefined { return this._options?.accountId; }
 	get isRepositoryMetadataEnabled(): boolean { return this._options?.disableRepositoryMetadata !== true; }
@@ -336,8 +362,8 @@ export class MissionControlEnvironment extends Disposable {
 		};
 	}
 
-	/** Returns the remote-control policy to forward, or throws when it prohibits this registration. */
-	private async _enforcePolicy(options: IMissionControlOptions): Promise<Record<string, unknown> | undefined> {
+	/** Returns the remote-control policy to forward and whether it approves sharing, or throws when it prohibits this registration. */
+	private async _enforcePolicy(options: IMissionControlOptions): Promise<IMissionControlPolicyEvaluation | undefined> {
 		if (!this._host.getRemoteControlPolicy) {
 			throw new CategorizedConnectionError('AgentHostUnavailable', 'Cannot register before reading remote-control policy');
 		}
@@ -356,6 +382,7 @@ export class MissionControlEnvironment extends Disposable {
 		let reason = remoteControl?.mode === 'disabled'
 			? 'GitHub environments are disabled by your organization\'s remote-control policy'
 			: undefined;
+		let approved = remoteControl === undefined || remoteControl.mode === 'enabled';
 		if (remoteControl?.mode === 'requireSSO' && this._host.getRemoteControlAuth) {
 			const auth = await this._boundedRegistrationWork(this._host.getRemoteControlAuth(options.credential), 'remote-control SSO auth');
 			if (this._options !== options || this._store.isDisposed) {
@@ -365,13 +392,14 @@ export class MissionControlEnvironment extends Disposable {
 			if (evaluation === 'requireSSOUnsatisfied') {
 				reason = 'GitHub environments require an account in an organization approved by your administrator';
 			}
+			approved = evaluation === 'allowed';
 		}
 		if (reason) {
 			this._withdrawForPolicy(reason);
 			throw new MissionControlPolicyDisabledError(reason);
 		}
-		// Mission Control enforces the other remote-control modes.
-		return remoteControl;
+		// Mission Control enforces the other remote-control modes; they do not approve sharing by themselves.
+		return { remoteControl, approved };
 	}
 
 	private _withdrawForPolicy(reason: string): void {
@@ -385,6 +413,7 @@ export class MissionControlEnvironment extends Disposable {
 	private _withdraw(): void {
 		this._configurationEpoch++;
 		this._generation++;
+		this._clearApproval();
 		this._options = undefined;
 		this._configurationWait.clear();
 		this._environment = undefined;
@@ -475,6 +504,7 @@ export class MissionControlEnvironment extends Disposable {
 				|| executionAuthenticationChanged
 				|| (this._options.useLocalCredentials === true) !== (options.useLocalCredentials === true)) {
 				this._generation++;
+				this._clearApproval();
 				this._handler.clear();
 				this._mirrorAttachment.clear();
 				this._server.clear();
@@ -761,6 +791,7 @@ export class MissionControlEnvironment extends Disposable {
 			}
 		} catch (error) {
 			if (generation === this._generation) {
+				this._clearApproval();
 				this._retryDelay = Math.min(30_000, this._retryDelay * 2);
 				if (error instanceof CloudSandboxRequestError) {
 					this._failureStartedAt ??= Date.now();
@@ -808,10 +839,12 @@ export class MissionControlEnvironment extends Disposable {
 			return false;
 		}
 		// Policy gates relay recovery and credential refreshes too, not only registration and heartbeats.
-		const remoteControl = options.live ? await this._enforcePolicy(options) : undefined;
+		const evaluation = options.live ? await this._enforcePolicy(options) : undefined;
 		if (generation !== this._generation || this._options !== options || this._store.isDisposed) {
 			return false;
 		}
+		const remoteControl = evaluation?.remoteControl;
+		const approved = evaluation?.approved === true;
 		const policy = JSON.stringify(remoteControl ?? null);
 		// A changed policy must reach Mission Control through registration before the relay reconnects.
 		const policyChanged = !!options.live && this._environment !== undefined && policy !== this._policy;
@@ -843,6 +876,7 @@ export class MissionControlEnvironment extends Disposable {
 				if (recovering) {
 					await this._connectRelay(options, generation);
 				}
+				this._confirmApproval(options, generation, policyRefresh, approved);
 				return true;
 			}
 		}
@@ -856,6 +890,7 @@ export class MissionControlEnvironment extends Disposable {
 			if (recovering) {
 				await this._connectRelay(options, generation);
 			}
+			this._confirmApproval(options, generation, policyRefresh, approved);
 			return !!recovering;
 		}
 		const path = !register && this._environment
@@ -907,7 +942,40 @@ export class MissionControlEnvironment extends Disposable {
 		this._policy = policy;
 		this._appliedPolicyRefresh = policyRefresh;
 		await this._connectRelay(options, generation);
+		this._confirmApproval(options, generation, policyRefresh, approved);
 		return true;
+	}
+
+	/**
+	 * Records a check-in that re-evaluated policy. A check-in superseded by a reconfiguration or by a policy change that
+	 * arrived while it was in flight leaves the current status alone; the follow-up check-in decides.
+	 */
+	private _confirmApproval(options: IMissionControlOptions, generation: number, policyRefresh: number, approved: boolean): void {
+		if (generation !== this._generation || this._options !== options || policyRefresh !== this._policyRefresh || this._store.isDisposed) {
+			return;
+		}
+		const environment = this._environment;
+		const owner = this._canonicalOwner;
+		const server = this._server.value;
+		// Only a policy evaluated for a live registration approves: loopback test registrations skip policy entirely.
+		// `parseEnvironment` maps `owner_id` and the legacy `user_id` to one owner, which check-in verified as canonical.
+		if (!approved || !options.live || !environment || !owner || environment.owner_id !== owner || environment.user_id !== owner
+			|| !this._sealing.value || !server || server.isClosed) {
+			this._clearApproval();
+			return;
+		}
+		let registration = this._approval?.generation === generation ? this._approval.registration : undefined;
+		if (registration?.owner !== owner || registration.environmentId !== environment.id) {
+			registration = { owner, environmentId: environment.id };
+			this._approval = { generation, registration };
+		}
+		this._approvalExpiry.value = disposableLongTimeout(() => this._clearApproval(), approvalLifetime);
+		this._approvedRegistration.set(registration, undefined);
+	}
+
+	private _clearApproval(): void {
+		this._approvalExpiry.clear();
+		this._approvedRegistration.set(undefined, undefined);
 	}
 
 	private async _connectRelay(options: IMissionControlOptions, generation: number): Promise<void> {
@@ -971,6 +1039,9 @@ export class MissionControlEnvironment extends Disposable {
 		const connectionWatch = StopWatch.create(false);
 		let relayReady = false;
 		this._handler.value = combinedDisposable(this._host.attach(server, this._initialRoots ?? [], () => this._roots, () => this._options?.projects ?? this._roots, options.defaultDirectory), server.onClose(() => {
+			if (this._server.value === server) {
+				this._clearApproval();
+			}
 			if (generation === this._generation && !this._store.isDisposed && this._server.value === server && this._options) {
 				if (relayReady) {
 					const close = server.closeInfo;

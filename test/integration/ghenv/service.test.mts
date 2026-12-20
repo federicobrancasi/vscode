@@ -11,15 +11,15 @@ import { VSBuffer } from '../../../src/vs/base/common/buffer.js';
 import { CancellationToken, CancellationTokenSource } from '../../../src/vs/base/common/cancellation.js';
 import { Event } from '../../../src/vs/base/common/event.js';
 import { DisposableStore } from '../../../src/vs/base/common/lifecycle.js';
-import { observableValue } from '../../../src/vs/base/common/observable.js';
+import { isUUID } from '../../../src/vs/base/common/uuid.js';
 import { WebPubSubRelayTransport } from '../../../src/vs/platform/agentHost/browser/webPubSubRelayTransport.js';
 import { readAgentHostAuthenticationEncryption } from '../../../src/vs/platform/agentHost/common/meta/agentHostAuthenticationEncryption.js';
-import type { ProtocolMessage } from '../../../src/vs/platform/agentHost/common/state/sessionProtocol.js';
-import type { IGitHubEnvironmentServerGrant } from '../../../src/vs/platform/agentHost/node/gitHubEnvironmentServerHost.js';
+import { isJsonRpcNotification, type JsonRpcNotification, type ProtocolMessage } from '../../../src/vs/platform/agentHost/common/state/sessionProtocol.js';
 import { sealMissionControlCredential } from '../../../src/vs/platform/agentHost/node/missionControl/missionControlAuthentication.js';
 import { NullLogService } from '../../../src/vs/platform/log/common/log.js';
 import { createProtocolClient, installProtocolServer } from './protocol.mjs';
 import { createTestRelay } from './service.mjs';
+import { armTestOwner, testEndpoint, testOwner } from './owner.mjs';
 
 const ping = { jsonrpc: '2.0', id: 1, method: 'ping', params: { channel: 'ahp-root://' } } as const;
 
@@ -89,41 +89,102 @@ test('validates only the sealed fixture identity and interrupts both sockets exa
 	assert.throws(() => client.send(ping), /closed/);
 });
 
-async function serverTrial(store: DisposableStore, enabled = true) {
+test('a custom AHP notification makes one round trip over the authenticated relay without editor access', { timeout: 5000 }, async t => {
+	const store = new DisposableStore();
+	t.after(() => store.dispose());
+	const relay = await createTestRelay(store);
+	installProtocolServer(store, relay.server, { scopedRelayCredentials: true, gitHubEnvironmentRelayTestOwner: () => '123' });
+	const connection = Event.toPromise(relay.server.onConnection, store);
+	const transport = new WebPubSubRelayTransport(relay.options, new NullLogService());
+	const client = createProtocolClient(store, transport, { clientId: relay.options.clientId });
+	await client.connect();
+	const lane = await connection;
+	await relay.authenticate(client);
+	const requests: JsonRpcNotification[] = [];
+	const replies: JsonRpcNotification[] = [];
+	const method: string = 'vscode/githubEnvironmentRelayTest';
+	for (const [endpoint, messages] of [[lane, requests], [transport, replies]] as const) {
+		store.add(endpoint.onMessage(message => {
+			if (isJsonRpcNotification(message) && message.method === method) {
+				messages.push(message);
+			}
+		}));
+	}
+	await client.testGitHubEnvironmentRelay(CancellationToken.None);
+	await client.ping();
+	assert.equal(await client.acquireGitHubEnvironmentServer(CancellationToken.None), undefined);
+	const params = requests[0]?.params;
+	assert.ok(params && typeof params === 'object' && 'nonce' in params && typeof params.nonce === 'string' && isUUID(params.nonce));
+	const { nonce } = params;
+	assert.deepEqual({ requests, replies }, {
+		requests: [{ jsonrpc: '2.0', method, params: { kind: 'ping', nonce } }],
+		replies: [{ jsonrpc: '2.0', method, params: { kind: 'pong', nonce } }],
+	});
+});
+
+async function serverTrial(store: DisposableStore, enabled = true, initiallyOff = false) {
 	const relay = await createTestRelay(store);
 	const writes: VSBuffer[] = [];
 	const closed: DeferredPromise<void>[] = [];
-	const grant = observableValue<IGitHubEnvironmentServerGrant | undefined>('grant', {
-		owner: '123', expiresAt: Date.now() + 60_000,
-		server: {
-			connectionToken: randomUUID(),
-			async openStream() {
-				const done = new DeferredPromise<void>();
-				closed.push(done);
-				let first = true;
-				return {
-					async read() {
-						if (first) {
-							first = false;
-							return VSBuffer.fromString('server hello');
-						}
-						await done.p;
-						return undefined;
-					},
-					async write(data) { writes.push(data); },
-					async drain() { },
-					async end() { done.complete(); },
-					dispose() { done.complete(); }
-				};
-			}
+	const { owner, access, registration } = testOwner(store, relay, testEndpoint({
+		connectionToken: randomUUID(),
+		async openStream() {
+			const done = new DeferredPromise<void>();
+			closed.push(done);
+			let first = true;
+			return {
+				async read() {
+					if (first) {
+						first = false;
+						return VSBuffer.fromString('server hello');
+					}
+					await done.p;
+					return undefined;
+				},
+				async write(data) { writes.push(data); },
+				async drain() { },
+				async end() { done.complete(); },
+				dispose() { done.complete(); }
+			};
 		}
-	});
-	installProtocolServer(store, relay.server, { scopedRelayCredentials: true, gitHubEnvironmentServer: enabled ? grant : undefined });
-	const client = createProtocolClient(store, new WebPubSubRelayTransport(relay.options, new NullLogService()), relay.options.clientId);
+	}));
+	if (enabled && !initiallyOff) {
+		await armTestOwner(store, owner);
+	}
+	installProtocolServer(store, relay.server, { scopedRelayCredentials: true, gitHubEnvironmentServer: enabled ? access : undefined });
+	const transport = new WebPubSubRelayTransport(relay.options, new NullLogService());
+	const client = createProtocolClient(store, transport, { clientId: relay.options.clientId, trustedEditorTransport: transport });
 	await client.connect();
 	await relay.authenticate(client);
-	return { relay, client, grant, writes, closed };
+	return { relay, client, owner, registration, writes, closed };
 }
+
+test('a connected chat client can use later editor approval without reconnecting', async t => {
+	const store = new DisposableStore();
+	t.after(() => store.dispose());
+	const { client, owner, closed } = await serverTrial(store, true, true);
+	await client.ping();
+	await assert.rejects(client.acquireGitHubEnvironmentServer(CancellationToken.None));
+	await owner.startMissionControlEditorAccess();
+	const pending = Event.toPromise(Event.filter(owner.onDidChangeMissionControlEditorAccess, status => status.state === 'pending'), store);
+	const rejected = assert.rejects(client.acquireGitHubEnvironmentServer(CancellationToken.None));
+	const request = await pending;
+	assert.ok(request.state === 'pending');
+	assert.equal(await owner.claimMissionControlEditorAccess(request.requestId), true);
+	assert.equal(await owner.claimMissionControlEditorAccess(request.requestId), false);
+	await owner.respondMissionControlEditorAccess(request.requestId, false);
+	await rejected;
+	assert.deepEqual([(await owner.getMissionControlEditorAccessStatus()).state, closed.length], ['off', 0]);
+	await armTestOwner(store, owner);
+	const capability = await client.acquireGitHubEnvironmentServer(CancellationToken.None);
+	assert.ok(capability?.get(), 'A warm client missed the new grant');
+	assert.equal((await owner.getMissionControlEditorAccessStatus()).state, 'active');
+	await owner.stopMissionControlEditorAccess();
+	await client.ping();
+	await assert.rejects(client.acquireGitHubEnvironmentServer(CancellationToken.None));
+	assert.equal(capability?.get(), undefined);
+	await client.ping();
+});
 
 test('chat admission without a server grant never opens an editor stream', async t => {
 	const store = new DisposableStore();
@@ -134,10 +195,27 @@ test('chat admission without a server grant never opens an editor stream', async
 	assert.equal(closed.length, 0);
 });
 
+test('registration loss revokes both editor streams but keeps the AHP connection', async t => {
+	const store = new DisposableStore();
+	t.after(() => store.dispose());
+	const { client, registration, closed } = await serverTrial(store);
+	const capability = await client.acquireGitHubEnvironmentServer(CancellationToken.None);
+	const server = capability?.get();
+	assert.ok(server);
+	const streams = await Promise.all([server.openStream(CancellationToken.None), server.openStream(CancellationToken.None)]);
+	await Promise.all(streams.map(stream => stream.read()));
+	const pending = streams.map(stream => assert.rejects(stream.read()));
+	registration.set(undefined, undefined);
+	await Promise.all([...pending, ...closed.map(event => event.p)]);
+	await client.ping();
+	await assert.rejects(client.acquireGitHubEnvironmentServer(CancellationToken.None));
+	assert.deepEqual([capability?.get(), closed.length], [undefined, 2]);
+});
+
 test('owner withdrawal aborts both dials without interrupting the chat lane', async t => {
 	const store = new DisposableStore();
 	t.after(() => store.dispose());
-	const { client, grant, closed, writes } = await serverTrial(store);
+	const { client, owner, closed, writes } = await serverTrial(store);
 	const capability = await client.acquireGitHubEnvironmentServer(CancellationToken.None);
 	const server = capability?.get();
 	assert.ok(server);
@@ -148,7 +226,7 @@ test('owner withdrawal aborts both dials without interrupting the chat lane', as
 	await streams[0].write(bytes);
 	await streams[0].drain();
 	assert.ok(Buffer.from(VSBuffer.concat(writes).buffer).equals(Buffer.from(bytes.buffer)));
-	grant.set(undefined, undefined);
+	await owner.stopMissionControlEditorAccess();
 	await Promise.all([...pending, ...closed.map(c => c.p)]);
 	assert.equal(capability?.get(), undefined);
 	await assert.rejects(server.openStream(CancellationToken.None));

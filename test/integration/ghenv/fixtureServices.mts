@@ -102,7 +102,7 @@ abstract class FixtureServices extends Disposable {
 					webSocketFactory: () => testSocket(channel)
 				});
 				const client = this.protocol.value = this.instantiationService.createInstance(AgentHostProtocolClient, address, transport, {
-					clientId: options.clientId, resolveInitialAuthentication: async () => authentication
+					clientId: options.clientId, resolveInitialAuthentication: async () => authentication, trustedEditorTransport: transport
 				});
 				try {
 					await client.connect();

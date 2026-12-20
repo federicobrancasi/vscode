@@ -9,7 +9,7 @@ import { Emitter, Event } from '../../../src/vs/base/common/event.js';
 import { DisposableStore } from '../../../src/vs/base/common/lifecycle.js';
 import { vNumber, vObj, vOptionalProp, vString } from '../../../src/vs/base/common/validation.js';
 import { upcastPartial } from '../../../src/vs/base/test/common/mock.js';
-import { AgentHostProtocolClient } from '../../../src/vs/platform/agentHost/browser/agentHostProtocolClient.js';
+import { AgentHostProtocolClient, type IAgentHostProtocolClientOptions } from '../../../src/vs/platform/agentHost/browser/agentHostProtocolClient.js';
 import { AgentHostFileSystemProvider } from '../../../src/vs/platform/agentHost/common/agentHostFileSystemProvider.js';
 import type { IAgentHostResourceService } from '../../../src/vs/platform/agentHost/common/agentHostResourceService.js';
 import { AgentHostClientConnectionKind } from '../../../src/vs/platform/agentHost/common/agentHostTelemetry.js';
@@ -57,8 +57,8 @@ export function installProtocolServer(store: DisposableStore, server: IProtocolS
 		createTestChatOwnershipService(state), createTestAgentHostProxyResolver(), NullAgentHostClientForwardingService));
 }
 
-export function createProtocolClient(store: DisposableStore, transport: IProtocolTransport, clientId: string) {
-	return store.add(new AgentHostProtocolClient('fixture', transport, { clientId, loadEstimator }, new NullLogService(),
+export function createProtocolClient(store: DisposableStore, transport: IProtocolTransport, options: Pick<IAgentHostProtocolClientOptions, 'clientId' | 'trustedEditorTransport'>) {
+	return store.add(new AgentHostProtocolClient('fixture', transport, { ...options, loadEstimator }, new NullLogService(),
 		upcastPartial<IAgentHostResourceService>({ connectionClosed() { } }), new TestConfigurationService(), NullTelemetryService,
 		upcastPartial<IWorkspaceTrustEnablementService>({ isWorkspaceTrustEnabled: () => true }), upcastPartial<IWorkspaceTrustManagementService>({ onDidChangeTrustedFolders: Event.None, onDidChangeTrust: Event.None, getTrustedUris: () => [] }),
 		upcastPartial<IWorkspaceTrustRequestService>({}), upcastPartial<IAssignmentService>({ onDidRefetchAssignments: Event.None, getCurrentExperiments: async () => undefined })));
@@ -142,7 +142,7 @@ export async function fixtureProtocol(invoke: Invocation, store: DisposableStore
 		}
 	});
 	connections.fire(transport(true));
-	const client = createProtocolClient(store, transport(false), clientId);
+	const client = createProtocolClient(store, transport(false), { clientId });
 	await client.connect();
 	if (client.initializeResult.get()?._meta?.['x-ghenv-fixture'] !== 1) {
 		throw new Error('Unsupported fixture protocol version');

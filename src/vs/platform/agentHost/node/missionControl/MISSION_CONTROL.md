@@ -36,15 +36,36 @@ Backend tests supply `IMissionControlOptions` directly to `MissionControlEnviron
 
 The backend setting's experimental feature tag does not restrict availability to development builds.
 
+### Test a custom AHP notification without starting VS Code Server
+
+Run the [offline round trip](../../../../../../test/integration/ghenv/service.test.mts) from the Core checkout with the repository's Node version and dependencies. It uses the real AHP endpoints, Mission Control protocol server and Web PubSub transport with an in-memory forwarding service and synthetic identity. It does not sign in, register a machine, or require Remote - Tunnels.
+
+```sh
+pnpm run build-fast --client-only
+node --import ./test/integration/ghenv/register.mts --test --test-name-pattern="custom AHP notification" test/integration/ghenv/service.test.mts
+```
+
+For a separately approved service trial, use matching desktop source builds and a dedicated test registration. Start the Windows development host with `VSCODE_GHENV_RELAY_TEST=1` in that launch's environment only. This enables replies on its desktop utility process, not on shipped builds or standalone CLI hosts. It neither turns on sharing nor grants editor access. Do not reuse a personal profile, copy a registration or change an existing host. Standard sharing permissions still apply to the test environment.
+
+In a local desktop or Agents window running from source, run **Developer: Test GitHub Environment Relay**. The picker lists remote user-local environments discovered online for the current account that already have an active Mission Control connection. Select the intended test environment and confirm. The command never connects to a new host or retries, and refuses ambiguous names and changed connections.
+
+The client sends one `vscode/githubEnvironmentRelayTest` notification with `kind: "ping"` and a fresh UUID. Only the active, writable connection of the currently approved owner can receive a `kind: "pong"` with the same UUID. These are diagnostic notifications, not the built-in AHP `ping`, a Web PubSub acknowledgement or an editor binding. The payload is excluded from AHP JSONL transcripts. With trace logging enabled, the host reports `Replied to a GitHub Environment relay test` without logging the UUID.
+
+A pass requires a matching reply on the same connection within 10 seconds. A timeout alone does not establish relay filtering: check the host opt-in, registration, policy, authentication and connection first. Only a live run tests deployed forwarding of this specific message. It does not establish device identity, confidentiality, large-frame support or editor performance.
+
 ### Desktop and browser resolver development
 
 The `gitHubEnvironmentResolver` proposal lets Remote - Tunnels under development request a managed connection for the current window's `ghenv+` authority. The suffix is the lowercase hex encoding of the UTF-8 environment ID, not a display name. The resolver runs in the local extension process on desktop or the local worker on web, never on the remote extension host. Core refreshes account-scoped discovery and requires an admitted, online user-local Mission Control connection for that ID.
 
-Chat access alone does not grant server access. The listener is off by default: no production composition supplies a server grant. Only the [local integration fixture](../../../../../../test/integration/ghenv/run.mts) opts in. The resolver neither installs a server nor opens a Dev Tunnel or a general TCP connection. Removing the host grant revokes the editor binding without removing ordinary chat access.
+Chat access alone does not grant server access. The experimental listener advertises protocol support independently of the current owner's decision, so an eligible client connected for chat can request editor access later without reconnecting. Only the [isolated service fixture](../../../../../../test/integration/ghenv/owner.mts) supplies a trusted transport and a test owner. A handshake advertisement alone cannot make an ordinary client send editor traffic. The resolver neither installs a server nor opens a Dev Tunnel or a general TCP connection.
+
+The local management channel, not AHP, controls temporary access. Starting arms a single request; it does not grant all devices on the same account access. An eligible request needs a separate local confirmation before the host starts the pre-provisioned server. A second physical lane cannot inherit consent by claiming the same name or client ID. Access expires 15 minutes after arming and is not persisted. Stop, owner or registration change, authorization loss, process exit and shutdown withdraw the binding. Stop does not disable GitHub Environment sharing.
 
 `vscode.githubEnvironmentServer: 1` in handshake metadata advertises protocol support, never a credential. An explicit resolution requests a new binding on the active owner-authenticated Mission Control connection. The host chooses the pre-provisioned endpoint; the client cannot supply a destination. Management and extension-host connections open independent streams. Each `vscode/githubEnvironmentServer/frame` notification belongs to a single binding. Flow control counts consumed payload bytes rather than serialized AHP sizes or Web PubSub publish acknowledgements. A transport change invalidates the binding instead of replaying pending editor data. VS Code Server handles its own reconnection after fresh admission.
 
-Treat these messages as confidential, including the server-specific handshake and data frames. This experimental contract is for local validation only. It does not establish an approved channel for live server authentication or protect application bytes from the service. Do not enable it on a live listener without an approved protection and revocation scheme, host consent, policy enforcement, service limits and compatible signed builds.
+Treat these messages as confidential, including the server-specific handshake and data frames. Version 1 is local-only: the service can read the server credential and application bytes. Neither authentication-token sealing nor transcript exclusion protects those frames. There is no live provider. The engineering controls stay unavailable without independently verified client identity, protected traffic, active registration, current policy and trusted server provisioning. Never configure these from a workspace, a command argument or a remote request. An incompatible protected transport needs distinct negotiation, not an automatic fallback to version 1.
+
+Before any registration-preserving trial, identify the existing sharing product and launch kind using the owner's normal product and sharing status. A display name, machine name or successful local build does not prove registration identity. Do not launch a second host against the owner's profile, copy the registration file or create a replacement. Stop if the original registration, ownership, compatible signed artifacts or a supported reversible update cannot be verified.
 
 For a headless check on Windows or macOS, use the checkout's pinned Node version and run these commands from the Core root after installing dependencies:
 
@@ -54,6 +75,8 @@ node --import ./test/integration/ghenv/register.mts ./test/integration/ghenv/ser
 ```
 
 The check starts a real VS Code Server on a generated local named pipe (Windows) or private Unix socket. It uses the Core resolver and managed socket handshake through the local service fixture, checks the server PID, verifies a file transfer in both directions, and waits for a separate extension host to report ready and exit. It does not need a desktop window, a packaged resolver extension, sign-in or sharing. It stops before activating workspace extensions, so it does not test editor features such as Git or debugging.
+
+Append `--supervised` on macOS to start the server only after the test owner approves through local management IPC. This checks startup, authenticated management, the child lifecycle, owner Stop and a subsequent ping over the original connection. The source-checkout verifier is a test double, not distribution evidence. The supervised Windows path must refuse startup without independent Windows pipe ownership and file access checks; the standalone Windows check above is not a substitute.
 
 The full macOS fixture launches the source-built VS Code Server on a private socket and a disposable development editor. The browser run uses the local vscode.dev development workbench, installed Chrome and a local build of the extension without its optional Marketplace extension pack. Only the generated project is trusted for the workflow checks.
 

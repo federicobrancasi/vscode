@@ -5,6 +5,17 @@
 
 import { isUUID } from '../../../base/common/uuid.js';
 
+export const gitHubEnvironmentRelayTestMethod = 'vscode/githubEnvironmentRelayTest';
+export type GitHubEnvironmentRelayTestFrame = { readonly kind: 'ping' | 'pong'; readonly nonce: string };
+
+/** This diagnostic never carries server frames or arbitrary echo data. */
+export function readGitHubEnvironmentRelayTestFrame(value: unknown): GitHubEnvironmentRelayTestFrame | undefined {
+	if (!isFrameObject(value) || (value.kind !== 'ping' && value.kind !== 'pong') || typeof value.nonce !== 'string' || !isUUID(value.nonce) || Object.keys(value).length !== 2) {
+		return undefined;
+	}
+	return { kind: value.kind, nonce: value.nonce };
+}
+
 export const gitHubEnvironmentServerMethod = 'vscode/githubEnvironmentServer/frame';
 export const gitHubEnvironmentFrameBytes = 16 * 1024;
 export const gitHubEnvironmentWindowBytes = 512 * 1024;

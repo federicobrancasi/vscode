@@ -18,7 +18,7 @@ import { AgentHostClientConnectionKind } from '../../common/agentHostTelemetry.j
 import { gitHubEnvironmentWindowBytes, type GitHubEnvironmentServerFrame } from '../../common/gitHubEnvironmentServerProtocol.js';
 import { GitHubEnvironmentStreamPool } from '../../common/gitHubEnvironmentServerStream.js';
 import type { IProtocolTransport } from '../../common/state/sessionTransport.js';
-import { GitHubEnvironmentServerHost, isGitHubEnvironmentServerLane, type IGitHubEnvironmentServerGrant } from '../../node/gitHubEnvironmentServerHost.js';
+import { GitHubEnvironmentServerHost, isAuthenticatedMissionControlLane, type IGitHubEnvironmentServerGrant } from '../../node/gitHubEnvironmentServerHost.js';
 
 const owner = 'owner';
 
@@ -113,14 +113,13 @@ suite('GitHubEnvironmentServerHost', () => {
 	const store = ensureNoDisposablesAreLeakedInTestSuite();
 
 	test('serves only the owner\'s authenticated, writable Mission Control lane', () => {
-		const grant: IGitHubEnvironmentServerGrant = { owner, expiresAt: 0, server: new TestServer() };
-		const isLane = (overrides: Partial<IProtocolTransport>) => isGitHubEnvironmentServerLane(upcastPartial<IProtocolTransport>({
+		const isLane = (overrides: Partial<IProtocolTransport>) => isAuthenticatedMissionControlLane(upcastPartial<IProtocolTransport>({
 			clientConnectionKind: AgentHostClientConnectionKind.MissionControl,
 			relayClientId: 'client',
 			relayPassive: false,
 			relayAuthentication: { authenticated: true, resource: 'https://api.github.com', owner },
 			...overrides,
-		}), 'client', grant);
+		}), 'client', owner);
 		assert.deepStrictEqual([
 			isLane({}),
 			isLane({ clientConnectionKind: AgentHostClientConnectionKind.WebPubSub }),
