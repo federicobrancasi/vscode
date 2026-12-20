@@ -14,6 +14,7 @@ import { autorun } from '../../../base/common/observable.js';
 import { isWindows } from '../../../base/common/platform.js';
 import { URI } from '../../../base/common/uri.js';
 import { generateUuid } from '../../../base/common/uuid.js';
+import { TransportBenchmarkHost } from '../common/transportBenchmark.js';
 import * as os from 'os';
 import { writeSync } from 'fs';
 import { getHeapStatistics } from 'node:v8';
@@ -186,6 +187,7 @@ async function startAgentHost(): Promise<void> {
 	let proxyResolver!: IAgentHostProxyResolver;
 	const hostLaunchKind = readAgentHostLaunchKind(process.env[AgentHostLaunchKindEnvVar]);
 	const relayTestRequested = process.env['VSCODE_GHENV_RELAY_TEST'] === '1';
+	const benchmarkRequested = process.env['VSCODE_GHENV_TRANSPORT_BENCHMARK'] === '1';
 	try {
 		byokLmBridgeRegistry = new ByokLmBridgeRegistry();
 		runtime = await createAgentHostRuntime({
@@ -450,6 +452,8 @@ async function startAgentHost(): Promise<void> {
 		? protocolIngressDisposables.add(new AgentHostDevTunnelSharing((): string | undefined => missionControl.environment.isEnabled ? missionControl.environment.accountId : undefined))
 		: undefined;
 	const isWindowsDesktopDevHost = isWindows && !environmentService.isBuilt && server instanceof UtilityProcessServer && hostLaunchKind === AgentHostLaunchKind.VSCodeMainProcess;
+	const relayTest = isWindowsDesktopDevHost && !productService.commit && relayTestRequested;
+	const benchmark = relayTest && benchmarkRequested ? new TransportBenchmarkHost() : undefined;
 	const missionControl = protocolIngressDisposables.add(instantiationService.createInstance(MissionControlHost, {
 		hostLaunchKind,
 		clientFileSystemProvider,
@@ -461,7 +465,8 @@ async function startAgentHost(): Promise<void> {
 			});
 		},
 		devTunnel: devTunnelSharing,
-		enableGitHubEnvironmentRelayTest: isWindowsDesktopDevHost && !productService.commit && relayTestRequested,
+		enableGitHubEnvironmentRelayTest: relayTest,
+		benchmark,
 	}));
 	const management = instantiationService.createInstance(
 		AgentHostManagementService,
@@ -586,7 +591,7 @@ async function startAgentHost(): Promise<void> {
 					localEndpoint.server,
 					// Dev Tunnel and SSH clients that use this window's agent host connect here and can run Dev Containers
 					// as on a standalone host. The window itself runs its own through the shared process.
-					{ ...localProtocolHandlerConfig, allowDevContainers: true },
+					{ ...localProtocolHandlerConfig, allowDevContainers: true, benchmark: benchmark && { host: benchmark, ingress: 'external' } },
 					clientFileSystemProvider,
 				));
 				protocolHandlers.push(localEndpointProtocolHandler);

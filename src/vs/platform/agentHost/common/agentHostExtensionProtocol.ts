@@ -45,7 +45,8 @@ import type { IAgentHostCatalogManagementCommandMap } from './agentHostCatalogMa
 import { AgentHostPluginManagementCapability, AgentHostSessionMcpEnablementCapability } from './meta/agentHostCustomizationManagementMeta.js';
 import { AgentHostGitHubEnvironmentCapabilityMetaKey, type IAgentHostGitHubEnvironmentStatus } from './meta/agentHostGitHubEnvironmentMeta.js';
 import { GitHubEnvironmentServerCapabilityMetaKey } from './meta/gitHubEnvironmentServerMeta.js';
-import { gitHubEnvironmentRelayTestMethod, gitHubEnvironmentServerMethod, type GitHubEnvironmentRelayTestFrame, type GitHubEnvironmentServerFrame } from './gitHubEnvironmentServerProtocol.js';
+import { gitHubEnvironmentRelayTestMethod, gitHubEnvironmentServerMethod, transportBenchmarkMethod, type GitHubEnvironmentRelayTestFrame, type GitHubEnvironmentServerFrame } from './gitHubEnvironmentServerProtocol.js';
+import type { BenchmarkFrame } from './transportBenchmark.js';
 import { AgentHostDevTunnelCapabilityMetaKey, type IAgentHostDevTunnel, type IAgentHostDevTunnelStatus } from './meta/agentHostDevTunnelMeta.js';
 import { AgentHostBuildMetaKey, AgentHostUpgradeMethodCapabilityMetaKey, type IAgentHostBuild } from './meta/agentHostUpgradeMeta.js';
 import type { IAgentDecisionsRequest, IAgentDecisionsResult } from './agentDecisions.js';
@@ -614,6 +615,7 @@ export interface IAgentHostExtensionCommandMap extends IAgentHostCustomizationMa
 }
 
 export interface IAgentHostExtensionNotificationMap {
+	[transportBenchmarkMethod]: BenchmarkFrame;
 	[gitHubEnvironmentRelayTestMethod]: GitHubEnvironmentRelayTestFrame;
 	[gitHubEnvironmentServerMethod]: GitHubEnvironmentServerFrame;
 	[ArtifactIntegrationUpdateNotification]: ArtifactIntegrationUpdate;

@@ -6,6 +6,7 @@
 import { isUUID } from '../../../base/common/uuid.js';
 
 export const gitHubEnvironmentRelayTestMethod = 'vscode/githubEnvironmentRelayTest';
+export const transportBenchmarkMethod = 'vscode/githubEnvironmentTransportBenchmark';
 export type GitHubEnvironmentRelayTestFrame = { readonly kind: 'ping' | 'pong'; readonly nonce: string };
 
 /** This diagnostic never carries server frames or arbitrary echo data. */
@@ -41,7 +42,7 @@ function isOffset(value: unknown): value is number {
 	return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
-function isFrameObject(value: unknown): value is Record<string, unknown> {
+export function isFrameObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 

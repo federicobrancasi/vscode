@@ -17,7 +17,7 @@ import { ILogService } from '../../log/common/log.js';
 import { AnswerShellAuthenticationExtensionMethod, RegisterGitHubEnvironmentExtensionMethod } from './agentHostExtensionProtocol.js';
 import { AHP_CANVAS_SCHEME } from './canvasUri.js';
 import { ClientForwardingDataNotification, ClientGitCredentialExtensionMethod } from './clientForwardingProtocol.js';
-import { gitHubEnvironmentRelayTestMethod, gitHubEnvironmentServerMethod } from './gitHubEnvironmentServerProtocol.js';
+import { gitHubEnvironmentRelayTestMethod, gitHubEnvironmentServerMethod, transportBenchmarkMethod } from './gitHubEnvironmentServerProtocol.js';
 import { redactAgentPermissionFeedback } from './meta/agentPermissionResponseMeta.js';
 import { AddMcpServerConfigurationMethod, ApplyCustomizationInstallationMethod } from './agentHostCatalogManagement.js';
 
@@ -90,7 +90,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /** Whether a protocol message must be excluded from optional AHP JSONL transcripts. */
 export function isExcludedAhpLogMessage(message: unknown): boolean {
-	return isRecord(message) && (message.method === gitHubEnvironmentServerMethod || message.method === gitHubEnvironmentRelayTestMethod);
+	return isRecord(message) && (message.method === gitHubEnvironmentServerMethod || message.method === gitHubEnvironmentRelayTestMethod || message.method === transportBenchmarkMethod);
 }
 
 /** Serializes writes and bounds a logical host's history across connection generations. */

@@ -17,7 +17,7 @@ import { NullLogService } from '../../../log/common/log.js';
 import { AhpJsonlLogger, AhpJsonlLogRetention, getAhpLogByteLength, isAhpJsonlLoggingEnabled, isAhpLogFileFor, stringifyAhpLogEntry } from '../../common/ahpJsonlLogger.js';
 import { AnswerShellAuthenticationExtensionMethod, RegisterGitHubEnvironmentExtensionMethod } from '../../common/agentHostExtensionProtocol.js';
 import { ClientForwardingDataNotification, ClientGitCredentialExtensionMethod } from '../../common/clientForwardingProtocol.js';
-import { gitHubEnvironmentRelayTestMethod, gitHubEnvironmentServerMethod } from '../../common/gitHubEnvironmentServerProtocol.js';
+import { gitHubEnvironmentRelayTestMethod, gitHubEnvironmentServerMethod, transportBenchmarkMethod } from '../../common/gitHubEnvironmentServerProtocol.js';
 
 suite('AhpJsonlLogger', () => {
 
@@ -712,7 +712,7 @@ suite('AhpJsonlLogger', () => {
 		));
 		const logFrames = () => {
 			for (const dir of ['c2s', 's2c'] as const) {
-				for (const method of [gitHubEnvironmentServerMethod, gitHubEnvironmentRelayTestMethod]) {
+				for (const method of [gitHubEnvironmentServerMethod, gitHubEnvironmentRelayTestMethod, transportBenchmarkMethod]) {
 					logger.log({ jsonrpc: '2.0', method, get params() { return assert.fail('Excluded frames must not be inspected'); } }, dir);
 					logger.log({ jsonrpc: '2.0', method, params: ['malformed'] }, dir, 4 * 1024 * 1024);
 				}

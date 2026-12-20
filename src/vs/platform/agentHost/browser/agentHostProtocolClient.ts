@@ -41,7 +41,8 @@ import { AgentHostChannelSubscription, agentHostStateChannelPolicy, agentHostSta
 import { countsAgainstWindow } from '../common/state/protocol/window-exempt.generated.js';
 import { AgentHostChannelError, AgentHostChannelErrorCode, reportAgentHostChannelFailure } from '../common/agentHostChannelTelemetry.js';
 import { AgentHostTcpBudget, AgentHostTcpConnection, agentHostTcpReceiveLimits, type IAgentHostTcpConnection } from '../common/agentHostTcpConnection.js';
-import { gitHubEnvironmentRelayTestMethod, gitHubEnvironmentServerMethod, readGitHubEnvironmentRelayTestFrame, type GitHubEnvironmentRelayTestFrame, type GitHubEnvironmentServerFrame } from '../common/gitHubEnvironmentServerProtocol.js';
+import { gitHubEnvironmentRelayTestMethod, gitHubEnvironmentServerMethod, readGitHubEnvironmentRelayTestFrame, transportBenchmarkMethod, type GitHubEnvironmentRelayTestFrame, type GitHubEnvironmentServerFrame } from '../common/gitHubEnvironmentServerProtocol.js';
+import { TransportBenchmarkRun, type BenchmarkFrame, type BenchmarkRequest } from '../common/transportBenchmark.js';
 import { supportsGitHubEnvironmentServer } from '../common/meta/gitHubEnvironmentServerMeta.js';
 import { GitHubEnvironmentServerClient } from './gitHubEnvironmentServerClient.js';
 import { LoadClientCertificatesExtensionMethod, type IAgentHostClientCertificatesProvider } from '../common/clientCertificatesProtocol.js';
@@ -208,6 +209,7 @@ function isConnectionClosedError(error: unknown): boolean {
 }
 
 interface IRemoteAgentHostExtensionNotificationMap {
+	[transportBenchmarkMethod]: { params: BenchmarkFrame };
 	[gitHubEnvironmentServerMethod]: { params: GitHubEnvironmentServerFrame };
 	[gitHubEnvironmentRelayTestMethod]: { params: GitHubEnvironmentRelayTestFrame };
 	'setClientManagedSettingsPermissions': { params: { permissions: IAgentHostManagedSettingsPermissions } };
@@ -413,6 +415,7 @@ export class AgentHostProtocolClient extends Disposable implements IAgentConnect
 	}>();
 	private readonly _tcpBudget = new AgentHostTcpBudget();
 	private readonly _environmentServer = this._register(new MutableDisposable<GitHubEnvironmentServerClient>());
+	private readonly _benchmark = this._register(new MutableDisposable<TransportBenchmarkRun>());
 	/** The single pending manual relay round trip, answered only on the transport that carried its ping. */
 	private _gitHubEnvironmentRelayTest: { readonly nonce: string; readonly transport: IProtocolTransport; readonly reply: DeferredPromise<void> } | undefined;
 	private readonly _trustedEditorTransport: IProtocolTransport | undefined;
@@ -3958,6 +3961,10 @@ export class AgentHostProtocolClient extends Disposable implements IAgentConnect
 	}
 
 	private _handleNotification(notification: JsonRpcNotification): void {
+		if (notification.method === transportBenchmarkMethod) {
+			this._benchmark.value?.receive(notification.params);
+			return;
+		}
 		if (notification.method === gitHubEnvironmentServerMethod) {
 			this._environmentServer.value?.receive(notification.params);
 			return;
@@ -4043,6 +4050,7 @@ export class AgentHostProtocolClient extends Disposable implements IAgentConnect
 					&& isAhpRootChannel(msg.params.channel) && msg.params.reason === AuthRequiredReason.Expired
 					&& msg.params.resource.resource === this._initialAuthenticationResource && !this._expiredRelayAuthentication) {
 					this._gitHubEnvironmentRelayTest?.reply.error(new CancellationError());
+					this._benchmark.clear();
 					this._environmentServer.clear();
 					const pendingTurns = this._subscriptionManager.getPendingActions().filter(p => p.action.type === ActionType.ChatTurnStarted).map(p => p.clientSeq);
 					this._expiredRelayAuthentication = { transport: this._transport, resource: msg.params.resource.resource, pendingTurns: new Set(pendingTurns), unsentTurns: new Set() };
@@ -4560,6 +4568,36 @@ export class AgentHostProtocolClient extends Disposable implements IAgentConnect
 		} finally {
 			store.dispose();
 			this._gitHubEnvironmentRelayTest = undefined;
+		}
+	}
+
+	async benchmarkTransport(request: BenchmarkRequest, token: CancellationToken) {
+		CancellationToken.throwIfCanceled(token);
+		const transport = this._transport;
+		const tunnel = this.clientConnectionKind === AgentHostClientConnectionKind.DevTunnel;
+		const current = () => this._transport === transport && this._state.kind === AgentHostClientState.Connected && (tunnel || this._isWritableMissionControlConnection());
+		if (this._benchmark.value || !current()) {
+			throw new Error('Benchmark requires an idle, connected GitHub Environment or Dev Tunnel');
+		}
+		const run = this._benchmark.value = new TransportBenchmarkRun(generateUuid(), frame => {
+			if (!current()) {
+				throw new CancellationError();
+			}
+			this._sendExtensionNotification(transportBenchmarkMethod, frame);
+		}, request.kind === 'identify' ? 10_000 : 60_000);
+		const listener = token.onCancellationRequested(() => run.dispose());
+		try {
+			const result = await this._raceClose(run.measure(request, tunnel ? 'external' : 'missionControl'), transport);
+			CancellationToken.throwIfCanceled(token);
+			if (!current()) {
+				throw new CancellationError();
+			}
+			return result;
+		} finally {
+			listener.dispose();
+			if (this._benchmark.value === run) {
+				this._benchmark.clear();
+			}
 		}
 	}
 

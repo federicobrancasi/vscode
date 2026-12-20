@@ -95,7 +95,8 @@ import { AgentHostClientForwardingCapabilityMetaKey } from '../../common/meta/ag
 import { AgentHostClientAssignmentContextMetaKey, ClientAssignmentContextChangedNotification } from '../../common/meta/agentHostClientAssignmentContextMeta.js';
 import { AgentHostClientRecentFoldersCapabilityMetaKey } from '../../common/meta/agentHostClientRecentFoldersMeta.js';
 import { getAgentHostGitHubEnvironmentStatus, type IAgentHostGitHubEnvironmentStatus } from '../../common/meta/agentHostGitHubEnvironmentMeta.js';
-import { gitHubEnvironmentRelayTestMethod, gitHubEnvironmentServerMethod } from '../../common/gitHubEnvironmentServerProtocol.js';
+import { gitHubEnvironmentRelayTestMethod, gitHubEnvironmentServerMethod, transportBenchmarkMethod } from '../../common/gitHubEnvironmentServerProtocol.js';
+import { TransportBenchmarkHost } from '../../common/transportBenchmark.js';
 import { getAgentHostDevTunnelStatus, type IAgentHostDevTunnelStatus } from '../../common/meta/agentHostDevTunnelMeta.js';
 import { MissionControlEnvironment } from '../../node/missionControl/missionControlEnvironment.js';
 import { MissionControlEditorAccess } from '../../node/missionControl/missionControlEditorAccess.js';
@@ -8287,6 +8288,31 @@ suite('ProtocolServerHandler', () => {
 			for (const transport of transports) {
 				assert.deepStrictEqual(transport.sent, [{ jsonrpc: '2.0', id: 2, result: null }], transport.clientId ?? 'direct');
 			}
+		});
+
+		test('transport benchmark needs explicit listener opt-in, active ownership and the correct ingress', async () => {
+			const host = new TransportBenchmarkHost();
+			let owner: string | undefined = 'owner';
+			const enabled = createExtensionHandler(undefined, { gitHubEnvironmentRelayTestOwner: () => owner, benchmark: { host, ingress: 'missionControl' } });
+			const disabled = createExtensionHandler(undefined, { gitHubEnvironmentRelayTestOwner: () => owner });
+			const external = createExtensionHandler(undefined, { benchmark: { host, ingress: 'external' } });
+			const active = connectRelayTestClient(enabled.relay, 'active');
+			const passive = connectRelayTestClient(enabled.relay, 'passive', AgentHostClientConnectionKind.MissionControl, true);
+			const other = connectRelayTestClient(disabled.relay, 'disabled');
+			const mislabeled = connectRelayTestClient(external.relay, 'relay', AgentHostClientConnectionKind.DevTunnel);
+			await Promise.all([enabled, disabled, external].map(handler => handler.scopedHandler.whenIdle()));
+			const count = (transport: MockProtocolTransport) => {
+				transport.sent.length = 0;
+				transport.simulateMessage(notification(transportBenchmarkMethod, { kind: 'identify', binding: generateUuid() }));
+				return findNotifications(transport.sent, transportBenchmarkMethod).length;
+			};
+			const replies = [active, passive, other, mislabeled].map(count);
+			active.relayAuthenticated = false;
+			replies.push(count(active));
+			active.relayAuthenticated = true;
+			owner = undefined;
+			replies.push(count(active));
+			assert.deepStrictEqual(replies, [1, 0, 0, 0, 0, 0]);
 		});
 
 		test('rejects an editor binding if relay authorization expires during admission without closing chat', async () => {

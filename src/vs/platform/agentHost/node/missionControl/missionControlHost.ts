@@ -53,6 +53,7 @@ import { IAgentHostChatOwnershipService } from '../agentHostChatOwnershipService
 import { IAgentConfigurationService } from '../agentConfigurationService.js';
 import { AgentHostAhpJsonlLoggingEnabledConfigKey, platformRootSchema } from '../../common/agentHostSchema.js';
 import { localProcessPathStyle } from '../../common/agentHostPathStyle.js';
+import type { TransportBenchmarkHost } from '../../common/transportBenchmark.js';
 import { ICopilotApiService } from '../shared/copilotApiService.js';
 
 interface IMissionControlHostOptions {
@@ -63,6 +64,7 @@ interface IMissionControlHostOptions {
 	/** Shares this host through a Dev Tunnel next to its GitHub environment, at the request of a relay client. */
 	readonly devTunnel?: IProtocolServerDevTunnel;
 	readonly enableGitHubEnvironmentRelayTest?: boolean;
+	readonly benchmark?: TransportBenchmarkHost;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -613,6 +615,7 @@ export class MissionControlHost extends Disposable {
 				sessionListAdapter: toMissionControlSessionList,
 				extension: relay.rootMeta ? this._instantiationService.createInstance(MissionControlCopilotExtension, this._projects) : undefined,
 				devTunnel: this._options.devTunnel,
+				benchmark: this._options.benchmark && { host: this._options.benchmark, ingress: 'missionControl' },
 				gitHubEnvironmentRelayTestOwner: this._options.enableGitHubEnvironmentRelayTest && this.environment.isEnabled
 					? () => this._publishedPolicy === 'allowed' ? this.environment.getApprovedRelayOwner(relay) : undefined
 					: undefined,

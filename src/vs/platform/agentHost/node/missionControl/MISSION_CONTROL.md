@@ -53,6 +53,14 @@ The client sends one `vscode/githubEnvironmentRelayTest` notification with `kind
 
 A pass requires a matching reply on the same connection within 10 seconds. A timeout alone does not establish relay filtering: check the host opt-in, registration, policy, authentication and connection first. Only a live run tests deployed forwarding of this specific message. It does not establish device identity, confidentiality, large-frame support or editor performance.
 
+### Temporary transport benchmark branch
+
+The separate benchmark build adds `vscode/githubEnvironmentTransportBenchmark`. It requires **both** `VSCODE_GHENV_RELAY_TEST=1` and `VSCODE_GHENV_TRANSPORT_BENCHMARK=1` in the isolated Windows desktop source launch. It never turns on sharing or starts a server. Leave sharing off during setup. Close the test app and omit the flags to remove the opt-in.
+
+The same process answers on owner-approved, authenticated Mission Control connections and on its token-validated external local endpoint. The latter also serves other authorized local callers: the host cannot identify a Dev Tunnel by a client-supplied label. The test client must independently confirm the actual Dev Tunnel transport and selected target. On each route call `benchmarkTransport({ kind: 'identify' }, token)` on the connected protocol client. Stop if the ingress is unexpected or the temporary instance IDs differ. Keep the same Windows process running across both measurements.
+
+Submit one `upload`, `download` or `duplex` request at a time with the verified `instance` and `bytes` of 4, 16, 64, 512, 1024 or 4096 KiB per direction. Both sides generate and check bytes in memory using the resolver stream pool. Completion includes peer consumption and confirmation. Identification is limited to 10 seconds, transfers to 60 seconds and the host to 256 MiB combined per process, including cancelled starts. The benchmark does not send user content or issue an editor grant. The native service suite checks both adapters with simulated forwarding and a local WebSocket, not the deployed services.
+
 ### Desktop and browser resolver development
 
 The `gitHubEnvironmentResolver` proposal lets Remote - Tunnels under development request a managed connection for the current window's `ghenv+` authority. The suffix is the lowercase hex encoding of the UTF-8 environment ID, not a display name. The resolver runs in the local extension process on desktop or the local worker on web, never on the remote extension host. Core refreshes account-scoped discovery and requires an admitted, online user-local Mission Control connection for that ID.

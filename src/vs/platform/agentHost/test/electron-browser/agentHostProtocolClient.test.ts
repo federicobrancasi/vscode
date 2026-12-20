@@ -2519,9 +2519,20 @@ suite('AgentHostProtocolClient', () => {
 					await connectClient(client, transport, { 'copilot.passive': passive });
 				}
 				await assert.rejects(client.testGitHubEnvironmentRelay(CancellationToken.None), /writable Mission Control relay/);
+				await assert.rejects(client.benchmarkTransport({ kind: 'identify' }, CancellationToken.None), /Benchmark requires/);
 				assert.deepStrictEqual(relayTestPings(transport), []);
 			}
 		});
+
+		test('transport benchmark times out on a non-participating host and drops the pending run', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
+			const { client, transport } = createLaneClient(AgentHostClientConnectionKind.DevTunnel);
+			await connectClient(client, transport);
+			await assert.rejects(client.benchmarkTransport({ kind: 'identify' }, CancellationToken.None), /timed out/);
+			const cancel = disposables.add(new CancellationTokenSource());
+			const next = client.benchmarkTransport({ kind: 'identify' }, cancel.token);
+			cancel.cancel();
+			await assert.rejects(next, CancellationError);
+		}));
 
 		test('gives up after 10 seconds without the pong, and its nonce cannot complete a later test', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
 			const { client, transport } = createLaneClient(AgentHostClientConnectionKind.MissionControl);

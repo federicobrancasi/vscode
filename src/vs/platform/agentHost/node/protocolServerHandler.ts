@@ -88,7 +88,8 @@ import { ActionEnvelope, ActionType, INotification, ProtocolActionEnvelope, isAn
 import { AutomationTargetKind, type AutomationDefinition, type AutomationSessionTemplate } from '../common/state/protocol/channels-automation/state.js';
 import { compareProtocolVersions, isActionKnownToVersion, PROTOCOL_VERSION } from '../common/state/protocol/version/registry.js';
 import { AgentHostTcpBudget } from '../common/agentHostTcpConnection.js';
-import { gitHubEnvironmentRelayTestMethod, gitHubEnvironmentServerMethod, readGitHubEnvironmentRelayTestFrame, readGitHubEnvironmentServerFrame, type GitHubEnvironmentServerFrame } from '../common/gitHubEnvironmentServerProtocol.js';
+import { gitHubEnvironmentRelayTestMethod, gitHubEnvironmentServerMethod, readGitHubEnvironmentRelayTestFrame, readGitHubEnvironmentServerFrame, transportBenchmarkMethod, type GitHubEnvironmentServerFrame } from '../common/gitHubEnvironmentServerProtocol.js';
+import type { BenchmarkIngress, TransportBenchmarkHost } from '../common/transportBenchmark.js';
 import { GitHubEnvironmentServerCapabilityMetaKey } from '../common/meta/gitHubEnvironmentServerMeta.js';
 import { GitHubEnvironmentServerHost, isAuthenticatedMissionControlLane, type IGitHubEnvironmentServerGrant } from './gitHubEnvironmentServerHost.js';
 import type { MissionControlEditorAccess } from './missionControl/missionControlEditorAccess.js';
@@ -780,6 +781,7 @@ export interface IProtocolServerConfig {
 	readonly devTunnel?: IProtocolServerDevTunnel;
 	/** Only an opted-in development listener supplies the current registration owner for the relay diagnostic. */
 	readonly gitHubEnvironmentRelayTestOwner?: () => string | undefined;
+	readonly benchmark?: { host: TransportBenchmarkHost; ingress: BenchmarkIngress };
 	/**
 	 * Experimental VS Code Server access for authenticated, writable Mission Control lanes of the grant's owner. Absent
 	 * unless the listener's composition opts in; never offered to direct, passive or other relay clients.
@@ -1718,8 +1720,42 @@ export class ProtocolServerHandler extends Disposable implements IAgentHostClien
 		}, message => this._handleClientNotification(client, message));
 	}
 
+	private _benchmarkAuthorization(client: IConnectedClient, ingress: BenchmarkIngress): (() => void) | undefined {
+		const transport = client.transport;
+		if (ingress === 'external') {
+			// Only the desktop's token-validated local socket has this opt-in. Never infer it from clientInfo.
+			if (transport.transportKind !== AgentHostTransportKind.WebSocket || transport.relayClientId !== undefined || transport.relayPassive || this._config.relayRootMeta || this._config.relayRoots) {
+				return undefined;
+			}
+			return () => {
+				if (client.disposables.isDisposed || this._getActiveClient(client.clientId) !== client) {
+					throw new CancellationError();
+				}
+			};
+		}
+		const owner = this._config.gitHubEnvironmentRelayTestOwner?.();
+		const check = owner && !this._config.relayRoots && isAuthenticatedMissionControlLane(transport, client.clientId, owner) && this._tryCaptureActiveRelayAuthorization(client);
+		return check ? () => {
+			check();
+			if (this._config.gitHubEnvironmentRelayTestOwner?.() !== owner) {
+				throw new CancellationError();
+			}
+		} : undefined;
+	}
+
 	private _handleClientNotification(client: IConnectedClient, message: JsonRpcNotification): void {
 		const method: string = message.method;
+		if (method === transportBenchmarkMethod) {
+			const benchmark = this._config.benchmark;
+			const check = benchmark && this._benchmarkAuthorization(client, benchmark.ingress);
+			if (benchmark && check && !client.disposables.isDisposed && this._getActiveClient(client.clientId) === client) {
+				void benchmark.host.receive(client.disposables, benchmark.ingress, message.params, params => {
+					check();
+					client.channels.send({ jsonrpc: '2.0', method, params });
+				}).catch(() => this._logService.warn('[ProtocolServer] Synthetic transport benchmark interrupted'));
+			}
+			return;
+		}
 		if (method === gitHubEnvironmentRelayTestMethod) {
 			const owner = this._config.gitHubEnvironmentRelayTestOwner?.();
 			if (!owner || this._config.relayRoots || !isAuthenticatedMissionControlLane(client.transport, client.clientId, owner)) {

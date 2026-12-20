@@ -9,13 +9,18 @@ import { test } from 'node:test';
 import { DeferredPromise } from '../../../src/vs/base/common/async.js';
 import { VSBuffer } from '../../../src/vs/base/common/buffer.js';
 import { CancellationToken, CancellationTokenSource } from '../../../src/vs/base/common/cancellation.js';
-import { Event } from '../../../src/vs/base/common/event.js';
-import { DisposableStore } from '../../../src/vs/base/common/lifecycle.js';
+import { Emitter, Event } from '../../../src/vs/base/common/event.js';
+import { DisposableStore, toDisposable } from '../../../src/vs/base/common/lifecycle.js';
+import { connectionTokenQueryName } from '../../../src/vs/base/common/network.js';
 import { isUUID } from '../../../src/vs/base/common/uuid.js';
 import { WebPubSubRelayTransport } from '../../../src/vs/platform/agentHost/browser/webPubSubRelayTransport.js';
+import { AgentHostClientConnectionKind } from '../../../src/vs/platform/agentHost/common/agentHostTelemetry.js';
+import { ReconnectingRelayTransport, type IRelayMessage } from '../../../src/vs/platform/agentHost/common/relayTransport.js';
+import { TransportBenchmarkHost } from '../../../src/vs/platform/agentHost/common/transportBenchmark.js';
 import { readAgentHostAuthenticationEncryption } from '../../../src/vs/platform/agentHost/common/meta/agentHostAuthenticationEncryption.js';
 import { isJsonRpcNotification, type JsonRpcNotification, type ProtocolMessage } from '../../../src/vs/platform/agentHost/common/state/sessionProtocol.js';
 import { sealMissionControlCredential } from '../../../src/vs/platform/agentHost/node/missionControl/missionControlAuthentication.js';
+import { WebSocketProtocolServer } from '../../../src/vs/platform/agentHost/node/webSocketTransport.js';
 import { NullLogService } from '../../../src/vs/platform/log/common/log.js';
 import { createProtocolClient, installProtocolServer } from './protocol.mjs';
 import { createTestRelay } from './service.mjs';
@@ -120,6 +125,59 @@ test('a custom AHP notification makes one round trip over the authenticated rela
 		requests: [{ jsonrpc: '2.0', method, params: { kind: 'ping', nonce } }],
 		replies: [{ jsonrpc: '2.0', method, params: { kind: 'pong', nonce } }],
 	});
+});
+
+test('transport benchmark verifies both directions and the same host on two independent listeners', async t => {
+	const store = new DisposableStore();
+	t.after(() => store.dispose());
+	const host = new TransportBenchmarkHost();
+	const relay = await createTestRelay(store);
+	installProtocolServer(store, relay.server, { scopedRelayCredentials: true, gitHubEnvironmentRelayTestOwner: () => '123', benchmark: { host, ingress: 'missionControl' } });
+	const log = new NullLogService();
+	const github = createProtocolClient(store, new WebPubSubRelayTransport(relay.options, log), { clientId: relay.options.clientId });
+	await github.connect();
+	await relay.authenticate(github);
+	const token = CancellationToken.None;
+	const { instance, ingress } = await github.benchmarkTransport({ kind: 'identify' }, token);
+	assert.ok(isUUID(instance) && ingress === 'missionControl');
+
+	// Local stand-in for the tunnel gateway, using the desktop relay client and a token-validated WebSocket.
+	const secret = randomUUID();
+	const server = store.add(await WebSocketProtocolServer.create({ host: '127.0.0.1', port: 0, connectionTokenValidate: value => value === secret }, log));
+	await server.whenListening;
+	installProtocolServer(store, server, { relayRootMeta: undefined, benchmark: { host, ingress: 'external' } });
+	const messages = store.add(new Emitter<IRelayMessage>());
+	const closed = store.add(new Emitter<string>());
+	const socket = new WebSocket(`ws://127.0.0.1:${server.boundPort}/?${connectionTokenQueryName}=${secret}`);
+	store.add(toDisposable(() => socket.close()));
+	const connectionId = randomUUID();
+	socket.onmessage = event => messages.fire({ connectionId, data: event.data });
+	socket.onclose = () => closed.fire(connectionId);
+	await new Promise<void>((resolve, reject) => {
+		socket.onopen = () => resolve();
+		socket.onerror = () => reject(new Error('Local benchmark socket failed'));
+	});
+	const tunnel = createProtocolClient(store, new ReconnectingRelayTransport(async () => ({ connectionId }), {
+		onDidRelayActivity: Event.None, onDidRelayClose: closed.event, onDidRelayMessage: messages.event,
+		async relaySend(_id, data) { socket.send(data); }
+	}, () => undefined, log, 'fixture', AgentHostClientConnectionKind.DevTunnel), { clientId: randomUUID() });
+	await tunnel.connect();
+	assert.deepEqual(await tunnel.benchmarkTransport({ kind: 'identify' }, token), { kind: 'complete', instance, ingress: 'external' });
+	for (const client of [github, tunnel]) {
+		await assert.rejects(client.benchmarkTransport({ kind: 'download', instance: randomUUID(), bytes: 4096 }, token));
+		await assert.rejects(client.benchmarkTransport({ kind: 'upload', instance, bytes: 4097 }, token));
+		for (const kind of ['upload', 'download', 'duplex'] as const) {
+			const transfer = client.benchmarkTransport({ kind, instance, bytes: kind === 'duplex' ? 4194304 : 65536 }, token);
+			await client.ping();
+			assert.equal((await transfer).instance, instance);
+		}
+		const cancellation = store.add(new CancellationTokenSource());
+		const cancelled = client.benchmarkTransport({ kind: 'duplex', instance, bytes: 1048576 }, cancellation.token);
+		cancellation.cancel();
+		await assert.rejects(cancelled);
+		await client.ping();
+		assert.equal(await client.acquireGitHubEnvironmentServer(token), undefined);
+	}
 });
 
 /** `opening` runs before each fake server socket is returned, so a test can hold a dial open. */
