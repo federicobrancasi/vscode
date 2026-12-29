@@ -89,6 +89,8 @@ import { ActionEnvelope, ActionType, INotification, ProtocolActionEnvelope, isAn
 import { AutomationTargetKind, type AutomationDefinition, type AutomationSessionTemplate } from '../common/state/protocol/channels-automation/state.js';
 import { compareProtocolVersions, isActionKnownToVersion, PROTOCOL_VERSION } from '../common/state/protocol/version/registry.js';
 import { AgentHostTcpBudget } from '../common/agentHostTcpConnection.js';
+import { transportBenchmarkMethod } from '../common/gitHubEnvironmentServerProtocol.js';
+import type { TransportBenchmarkHost } from '../common/transportBenchmark.js';
 import { agentHostStateReceiveLimits, negotiateChannelFlowControl } from '../common/agentHostChannel.js';
 import { AgentHostChannelError } from '../common/agentHostChannelTelemetry.js';
 import { ChannelRecoveryKind, type ChannelFlowControl, type ResumedChannelSubscription } from '../common/state/protocol/common/state.js';
@@ -782,6 +784,8 @@ export interface IProtocolServerConfig {
 	 * supplies it, and never offered to direct or read-only clients.
 	 */
 	readonly gitHubEnvironmentServer?: IProtocolServerGitHubEnvironmentServer;
+	/** Test branch only: answers transfers over the previous stream implementation. */
+	readonly benchmark?: TransportBenchmarkHost;
 	/** The build advertised with the upgrade method. Defaults to this process's build. */
 	readonly build?: IAgentHostBuild;
 }
@@ -1724,6 +1728,16 @@ export class ProtocolServerHandler extends Disposable implements IAgentHostClien
 
 	private _handleClientNotification(client: IConnectedClient, message: JsonRpcNotification): void {
 		const method: string = message.method;
+		if (method === transportBenchmarkMethod) {
+			const check = client.transport.relayAuthentication?.authenticated === true ? this._captureRelayAuthorization(client) : undefined;
+			if (check) {
+				void this._config.benchmark?.receive(client.disposables, 'missionControl', message.params, params => {
+					check();
+					client.channels.send({ jsonrpc: '2.0', method, params });
+				}).catch(() => this._logService.warn('[ProtocolServer] Synthetic transport benchmark interrupted'));
+			}
+			return;
+		}
 		if (method === ClientAssignmentContextChangedNotification) {
 			const assignmentContext = readClientAssignmentContextChangedParams(message.params);
 			if (assignmentContext !== undefined) {

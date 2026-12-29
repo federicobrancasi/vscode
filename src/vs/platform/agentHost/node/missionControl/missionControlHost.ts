@@ -33,7 +33,7 @@ import { IAgentHostCompletions } from '../agentHostCompletions.js';
 import { IAgentHostProviderService } from '../agentHostProviderService.js';
 import { IAgentHostProxyResolver } from '../agentHostProxyResolver.js';
 import { AgentHostStateManager, IAgentHostStateManager } from '../agentHostStateManager.js';
-import { ProtocolServerHandler, type IProtocolServerDevTunnel } from '../protocolServerHandler.js';
+import { ProtocolServerHandler, type IProtocolServerConfig, type IProtocolServerDevTunnel } from '../protocolServerHandler.js';
 import { MissionControlEnvironment, type IMissionControlRelayDiagnostic } from './missionControlEnvironment.js';
 import { toMissionControlSocket, type MissionControlProtocolServer, type MissionControlPublishDiagnostic, type MissionControlRelayCloseReason } from './missionControlProtocolServer.js';
 import { MissionControlSdkEventSource } from './missionControlSdkEventSource.js';
@@ -62,6 +62,8 @@ interface IMissionControlHostOptions {
 	readonly trackProtocolHandler: (handler: ProtocolServerHandler) => IDisposable;
 	/** Shares this host through a Dev Tunnel next to its GitHub environment, at the request of a relay client. */
 	readonly devTunnel?: IProtocolServerDevTunnel;
+	/** Test branch only. */
+	readonly liveTest?: Pick<IProtocolServerConfig, 'gitHubEnvironmentServer' | 'benchmark'>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -612,6 +614,7 @@ export class MissionControlHost extends Disposable {
 				sessionListAdapter: toMissionControlSessionList,
 				extension: relay.rootMeta ? this._instantiationService.createInstance(MissionControlCopilotExtension, this._projects) : undefined,
 				devTunnel: this._options.devTunnel,
+				...(relay.rootMeta ? this._options.liveTest : undefined),
 				relayResourceRoots: readOnly => this._resourceRoots(readOnly, getRoots()),
 				defaultDirectory: directory ? URI.file(directory).toString() : undefined,
 				completionTriggerCharacters: this._completions.triggerCharacters,

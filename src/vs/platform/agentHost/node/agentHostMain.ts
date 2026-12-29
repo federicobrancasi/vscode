@@ -14,6 +14,8 @@ import { autorun } from '../../../base/common/observable.js';
 import { isWindows } from '../../../base/common/platform.js';
 import { URI } from '../../../base/common/uri.js';
 import { generateUuid } from '../../../base/common/uuid.js';
+import { CancellationToken } from '../../../base/common/cancellation.js';
+import { TransportBenchmarkHost } from '../common/transportBenchmark.js';
 import * as os from 'os';
 import { writeSync } from 'fs';
 import { getHeapStatistics } from 'node:v8';
@@ -448,6 +450,13 @@ async function startAgentHost(): Promise<void> {
 	const devTunnelSharing = server instanceof UtilityProcessServer
 		? protocolIngressDisposables.add(new AgentHostDevTunnelSharing((): string | undefined => missionControl.environment.isEnabled ? missionControl.environment.accountId : undefined))
 		: undefined;
+	// Test branch only: offers the server named by the environment to the owner's own clients. Never in a built product.
+	const testSocketPath = process.env['VSCODE_GHENV_TEST_SOCKET'];
+	const testConnectionToken = process.env['VSCODE_GHENV_TEST_TOKEN'];
+	const testAccess = !environmentService.isBuilt && testSocketPath && testConnectionToken
+		? { socketPath: testSocketPath, connectionToken: testConnectionToken, withdrawn: CancellationToken.None }
+		: undefined;
+	const liveTest = testAccess && { gitHubEnvironmentServer: { requestAccess: async () => testAccess }, benchmark: new TransportBenchmarkHost() };
 	const missionControl = protocolIngressDisposables.add(instantiationService.createInstance(MissionControlHost, {
 		hostLaunchKind,
 		clientFileSystemProvider,
@@ -459,6 +468,7 @@ async function startAgentHost(): Promise<void> {
 			});
 		},
 		devTunnel: devTunnelSharing,
+		liveTest,
 	}));
 	const management = instantiationService.createInstance(
 		AgentHostManagementService,

@@ -48,6 +48,8 @@ import { AgentHostDevTunnelCapabilityMetaKey, type IAgentHostDevTunnel, type IAg
 import { AgentHostBuildMetaKey, AgentHostUpgradeMethodCapabilityMetaKey, type IAgentHostBuild } from './meta/agentHostUpgradeMeta.js';
 import { AgentHostSecondaryAssignmentContextMetaKey, SecondaryAssignmentContextChangedNotification, type ISecondaryAssignmentContextChangedParams } from './meta/agentHostSecondaryAssignmentContextMeta.js';
 import type { IAgentDecisionsRequest, IAgentDecisionsResult } from './agentDecisions.js';
+import { transportBenchmarkMethod } from './gitHubEnvironmentServerProtocol.js';
+import type { BenchmarkFrame } from './transportBenchmark.js';
 
 export { supportsAgentHostArtifactRemoval } from './meta/agentHostArtifactRemovalMeta.js';
 export { StageCreateSessionImportChunkExtensionMethod, stageCreateSessionImportChunkParamsValidator, supportsAgentHostCreateSessionImport };
@@ -631,6 +633,7 @@ export interface IAgentHostExtensionCommandMap extends IAgentHostCustomizationMa
 }
 
 export interface IAgentHostExtensionNotificationMap {
+	[transportBenchmarkMethod]: BenchmarkFrame;
 	[ArtifactIntegrationUpdateNotification]: ArtifactIntegrationUpdate;
 	[GitHubEnvironmentChangedNotification]: IAgentHostGitHubEnvironmentStatus;
 	[DevTunnelChangedNotification]: IAgentHostDevTunnelStatus;

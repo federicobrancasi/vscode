@@ -42,6 +42,8 @@ import { AgentHostChannelSubscription, agentHostStateChannelPolicy, agentHostSta
 import { countsAgainstWindow } from '../common/state/protocol/window-exempt.generated.js';
 import { AgentHostChannelError, AgentHostChannelErrorCode, reportAgentHostChannelFailure } from '../common/agentHostChannelTelemetry.js';
 import { AgentHostTcpBudget, AgentHostTcpConnection, getAgentHostTcpReceiveLimits, type IAgentHostTcpConnection } from '../common/agentHostTcpConnection.js';
+import { transportBenchmarkMethod } from '../common/gitHubEnvironmentServerProtocol.js';
+import { TransportBenchmarkRun, type BenchmarkFrame, type BenchmarkRequest } from '../common/transportBenchmark.js';
 import { LoadClientCertificatesExtensionMethod, type IAgentHostClientCertificatesProvider } from '../common/clientCertificatesProtocol.js';
 import { AgentHostClientCertificatesCapabilityMetaKey } from '../common/meta/agentHostClientCertificatesMeta.js';
 import { ClientProxyChangedExtensionMethod, LookupClientProxyBasicAuthorizationExtensionMethod, lookupClientProxyBasicAuthorizationParamsValidator, LookupClientProxyKerberosAuthorizationExtensionMethod, lookupClientProxyKerberosAuthorizationParamsValidator, ResolveClientProxyExtensionMethod, resolveClientProxyParamsValidator, type IAgentHostClientProxyProvider } from '../common/clientProxyProtocol.js';
@@ -207,6 +209,7 @@ function isConnectionClosedError(error: unknown): boolean {
 }
 
 interface IRemoteAgentHostExtensionNotificationMap {
+	[transportBenchmarkMethod]: { params: BenchmarkFrame };
 	'setClientManagedSettingsPermissions': { params: { permissions: IAgentHostManagedSettingsPermissions } };
 	[ClientForwardingDataNotification]: { params: { connection: number; data: string } };
 	[ClientForwardingCloseNotification]: { params: { connection: number } };
@@ -408,6 +411,7 @@ export class AgentHostProtocolClient extends Disposable implements IAgentConnect
 		bufferedBytes: number;
 	}>();
 	private readonly _tcpBudget = new AgentHostTcpBudget();
+	private readonly _benchmark = this._register(new MutableDisposable<TransportBenchmarkRun>());
 	private readonly _channelScheduler = this._register(new MutableDisposable<AgentHostChannelScheduler>());
 	private _mcpAuthenticationHandler: ((request: IAgentHostMcpAuthenticationRequest) => Promise<boolean>) | undefined;
 	private readonly _recentFoldersProviders = new Set<() => readonly URI[]>();
@@ -4051,6 +4055,10 @@ export class AgentHostProtocolClient extends Disposable implements IAgentConnect
 	}
 
 	private _handleNotification(notification: JsonRpcNotification): void {
+		if (notification.method === transportBenchmarkMethod) {
+			this._benchmark.value?.receive(notification.params);
+			return;
+		}
 		const msg = notification as AhpNotification;
 		if (notification.method === ClientForwardingDataNotification) {
 			const { content } = clientForwardingDataParamsValidator.validate(notification.params);
@@ -4633,6 +4641,17 @@ export class AgentHostProtocolClient extends Disposable implements IAgentConnect
 			throw new Error('Agent host does not support TCP connections on this transport');
 		}
 		return this._openTcpConnection(target);
+	}
+
+	/** Test branch only: one transfer over the previous stream implementation. */
+	async benchmarkTransport(request: BenchmarkRequest) {
+		const transport = this._transport;
+		const run = this._benchmark.value = new TransportBenchmarkRun(generateUuid(), frame => this._sendExtensionNotification(transportBenchmarkMethod, frame));
+		try {
+			return await this._raceClose(run.measure(request, 'missionControl'), transport);
+		} finally {
+			this._benchmark.clear();
+		}
 	}
 
 	async acquireGitHubEnvironmentServer(token: CancellationToken): Promise<IGitHubEnvironmentServer> {
